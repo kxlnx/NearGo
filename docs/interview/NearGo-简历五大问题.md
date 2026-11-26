@@ -3043,6 +3043,39 @@ Quartz 是 Java 里最老牌的调度框架：支持 Cron、任务持久化到�
 ---
 
 
+#### 8. 一轮对账的完整生命周期（从调度到重试）
+
+> 第 4 节讲单条记录怎么处置，这一节把"一次调度"从头到尾串起来：**触发 → 扫描 → 逐条处置 → 数量对账 → 失败上报 → 下一轮收敛**。
+
+```text
+XXL-JOB Admin 到点调度（Cron 在 Admin 配，不在代码里）
+  → 执行器 POST /run → JobThread 调 reconcile()
+      → enabled=false ? 直接 return（seckill.reconcile.enabled，默认 true）
+      → repairReservations()
+          → SCAN seckill:reservation:*（cursor，count=100）
+              → 每条记录：try {
+                    entries(key) → ReservationRequest + ReservationContext
+                    FlowEngine.run(Root, request, ctx, 16)      ← 第 4 节的四轮
+                    logOutcome(outcome)
+                } catch (Exception e) {
+                    hasFailure = true; log.error(...); 继续下一条   ← 单条失败不中断扫描
+                }
+      → reconcileActiveOrderCounts()
+          → SCAN seckill:order:*，Set 人数 vs MySQL 未取消订单数
+          → 不一致：log.warn（只告警，不自动修）
+      → hasFailure ?
+          是 → throw IllegalStateException（XXL-JOB 记失败，按 Admin 配置重试）
+          否 → 本次执行成功，等下一轮
+  → 下一轮重新 SCAN：上一轮没修好的流水还在，幂等动作再执行一次也不会写坏
+```
+
+一轮里几个容易忽略的点：
+
+- **开关在任务入口**：`enabled=false` 时连 SCAN 都不做，用于紧急停对账；
+- **单条异常不中断扫描**：每条记录独立 `try/catch`，失败只置 `hasFailure`，其他记录继续处理，最后统一抛给调度器；
+- **数量对账在失败上报之前**：即使有单条补偿失败，数量对账也会跑完，保证告警不被跳过；
+- **补偿动作幂等**：重投复用原订单 ID、释放走 Lua 的 `SISMEMBER` 守卫、`SADD/DEL` 天然幂等——所以"失败重试"和"下一轮重扫"都不会产生重复订单或重复回补；
+- **SCAN 是弱一致遍历**：遍历期间新增/删除的 key 可能漏或重复，下一轮会补上；当前没有按券分片，数据量大时应改为分片对账（见第 7 节）。
 ### 3.2 补偿账本：把"事后账本"落成一张表（有界重试）
 
 *对应简历第 3 条 · 补偿账本部分（原文档未覆盖，本次新增）*
@@ -4394,197 +4427,204 @@ flowchart TD
 | 数据库库存扣减影响 0 行 | 节点 4 | `throw IllegalStateException("数据库库存与 Redis 预扣状态不一致")` | 事务回滚；Redis 预扣仍在 → 由对账任务处置（见 5.2） | 消费失败由 MQ 重试 + 对账兜底 |
 | 未拿到用户锁 | 节点 2 | `throw IllegalStateException("用户订单并发锁获取失败")` | 事务回滚 | MQ 重试 |
 
-#### 4. 核心代码：从骨架到业务（框架可整包搬走）
+#### 4. 核心代码：从 Spring 启动到一次消费（完整流程）
 
-> 读法：**4.1、4.2 是框架骨架**（`ChainNode` + `Chain`，共 151 行，去掉业务后原样可搬）；**4.3 上下文**；**4.4 节点示例**（口诀：**查 → 拦 → 写上下文 → 决定是否接力**）；**4.5 装配 + 判环**；**4.6 调用**；**4.7 执行链路**；**4.8 为什么判环放在装配期**。
+> 这一节按"启动 → 装配 → 调用 → 执行"的顺序走一遍，读完要能回答三个问题：**节点是谁创建的、链是怎么连的、一次消费怎么跑完**。
+> 为省篇幅，下文 `OrderNode` 代指 `ChainNode<VoucherOrder, OrderCreateContext, OrderCreateOutcome>`；判环与上下文细节见本章末《附录 A》。
 
-**4.1 框架骨架①：节点契约（链表版）**（`framework/chain/ChainNode.java` 全文，64 行）
+**4.1 全貌：三张关系图**
+
+启动期（Spring 容器）：
+
+```text
+@ComponentScan
+  ├─ new OrderIdempotentNode()          @Service 单例，注入 @Resource Mapper
+  ├─ new UserLockNode()                 注入 RedissonClient
+  ├─ new UserVoucherIdempotentNode()
+  ├─ new StockDeductNode()
+  └─ new SaveOrderNode()
+          │
+          ▼
+OrderCreateChainConfig#orderCreateChain(5 个节点)   ← 形参注入，不是 new
+  ├─ setNext 串链：a → b → c → d → e
+  └─ Chain.assemble(a) 判环 → 返回 Chain 单例
+```
+
+运行期（每次 MQ 消费）：
+
+```text
+VoucherOrderServiceImpl（@Resource Chain）
+  └─ createVoucherOrder(order)   @Transactional
+       └─ chain.execute(order, ctx)
+            └─ a.apply → b.apply → c.apply → d.apply → e.apply
+```
+
+节点之间（联系只存在各自的 `next` 字段里）：
+
+```text
+a ──next──► b ──next──► c ──next──► d ──next──► e ──next──► null
+```
+
+`Chain` 对象只持有 `head` 和 `size`，**不存列表**；节点怎么走，全看每个节点自己的 `next`。
+
+**4.2 骨架：两个类，不到 50 行**（`framework/chain/ChainNode.java` + `Chain.java`，节点类只留三个方法）
 
 ```java
 public abstract class ChainNode<T, C, R> {
-
-    /** 下一跳：装配期由 setNext 注入一次，之后只读 */
     private ChainNode<T, C, R> next;
 
-    /** 串链：只在启动装配时调用一次，返回下一跳以便链式书写 */
     public ChainNode<T, C, R> setNext(ChainNode<T, C, R> next) {
-        if (this.next != null) {
-            throw new IllegalStateException("节点 " + name() + " 的 next 已装配过，不允许重复串链");
-        }
         this.next = next;
-        return next;
+        return next;                       // 返回下一跳，才能 a.setNext(b).setNext(c)
     }
 
-    /** 接力棒：中间节点校验通过后调用；终点节点不调用 */
-    protected R next(T request, C context) throws Exception {
-        if (next == null) {
-            throw new IllegalStateException("节点 " + name() + " 没有下一跳却调用了 next()，请检查装配顺序");
-        }
-        return next.apply(request, context);
+    protected R next(T req, C ctx) throws Exception {
+        return next.apply(req, ctx);       // 接力
     }
 
-    /** 本节点业务：查 → 拦 → 写上下文 → 接力（或直接 return 结果表示链到此结束） */
-    public abstract R apply(T request, C context) throws Exception;
-
-    /** 节点名称：装配期判环的报错路径展示用，默认取类名，可重写 */
-    public String name() {
-        return getClass().getSimpleName();
-    }
-
-    /** 仅供 Chain.assemble 在装配期遍历判环使用 */
-    final ChainNode<T, C, R> nextNode() {
-        return next;
-    }
+    public abstract R apply(T req, C ctx) throws Exception;   // 子类只写这一步
 }
 ```
+
+> 真实实现还多两行防御：`next` 重复装配就抛、没有下一跳却调 `next()` 就抛（`ChainNode.java:31-49`）。
 
 三条约定（被问"你的链怎么表达结束"就答这个）：
 
 | 情况 | 节点怎么做 | 语义 |
 | --- | --- | --- |
-| 校验通过 | `return next(request, context)` | 把接力棒交给下一跳 |
-| 命中幂等 / 无需继续 | **不调 `next()`**，直接 `return` 一个结果 | 链到此结束，**属于正常结束，不是异常** |
-| 出错 | `throw` | 中断链路并向上抛，由编排层决定事务回滚与 MQ 重试 |
+| 校验通过 | `return next(req, ctx)` | 把接力棒交给下一跳 |
+| 幂等命中 / 无需继续 | **不调 `next()`**，直接 `return` 结果 | 链到此结束，**正常结束，不是异常** |
+| 出错 | `throw` | 中断链路，事务回滚 + MQ 重试 |
 
-`setNext` 里那句"已装配过就不许再设"很关键：**装配是启动期行为，链结构在运行期不允许再改**——这是后面"运行期零开销"和"装配期判环一次就够"的前提。
-
-**4.2 框架骨架②：执行器 + 装配期判环**（`framework/chain/Chain.java` 核心，全文 87 行）
+执行器 `Chain` 只做两件事：**装配时判环 + 运行时转发**。
 
 ```java
-/** 装配入口：把串好的链头交进来，做一次静态判环 + 计数 */
-public static <T, C, R> Chain<T, C, R> assemble(ChainNode<T, C, R> head) {
-    if (head == null) {
-        throw new IllegalArgumentException("责任链头节点不能为空");
+public final class Chain<T, C, R> {
+    private final ChainNode<T, C, R> head;
+    private final int size;
+
+    private Chain(ChainNode<T, C, R> head, int size) {
+        this.head = head;
+        this.size = size;
     }
-    Set<ChainNode<T, C, R>> visited = Collections.newSetFromMap(
-            new IdentityHashMap<ChainNode<T, C, R>, Boolean>());     // 按对象身份记录，重访即成环
-    List<ChainNode<T, C, R>> path = new ArrayList<>();                // 记录路径供报错
-    ChainNode<T, C, R> node = head;
-    while (node != null) {
-        if (!visited.add(node)) {                                     // 走过 → 成环
-            throw new IllegalStateException("责任链装配成环：" + loopPath(path, node));
+
+    public static <T, C, R> Chain<T, C, R> assemble(ChainNode<T, C, R> head) {
+        Set<ChainNode<T, C, R>> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        List<ChainNode<T, C, R>> path = new ArrayList<>();
+        for (ChainNode<T, C, R> node = head; node != null; node = node.nextNode()) {
+            if (!visited.add(node)) {                       // 走过 → 成环
+                throw new IllegalStateException("责任链装配成环：" + loopPath(path, node));
+            }
+            path.add(node);
         }
-        path.add(node);
-        node = node.nextNode();                                       // 沿 next 走一步
+        return new Chain<>(head, path.size());
     }
-    return new Chain<>(head, path.size());
-}
 
-/** 执行整条链：从链头开始，结果由终点（或提前结束的节点）产出 */
-public R execute(T request, C context) throws Exception {
-    return head.apply(request, context);          // 运行期只是转发，零额外开销
-}
-```
-
-报错长这样（`loopPath` 会从重复节点第一次出现的位置开始拼环路）：`责任链装配成环：a -> b -> a`。
-
-**4.3 上下文：只放"过程中产生、后面还要用"的东西**（`service/order/OrderCreateContext.java` 全文，26 行）
-
-```java
-@Data
-public class OrderCreateContext {
-
-    private final VoucherOrder order;   // 本次要落库的订单（只读，构造时传入）
-    private RLock userLock;             // UserLockNode 获取，编排层 finally 里释放
-
-    /** 释放节点申请的锁；未加锁时是空操作（所以幂等提前结束的分支也能安全调用） */
-    public void releaseLock() {
-        if (userLock != null && userLock.isHeldByCurrentThread()) {
-            userLock.unlock();
-        }
+    public R execute(T request, C context) throws Exception {
+        return head.apply(request, context);                // 运行期只是转发
     }
 }
 ```
 
-节点本身不持有请求级数据（都是 Spring 单例，成员变量只有 `@Resource` 注入的依赖），一次调用的数据全在 Context 里——这是节点能并发安全的前提。
+**4.3 五个节点：每个都只看 `apply`**
 
-**4.4 节点示例：四种语义各一个代表**（`OrderIdempotentNode.java:22-29`、`UserLockNode.java:23-31`、`StockDeductNode.java:23-34`、`SaveOrderNode.java:21-24`）
+① 订单 ID 幂等：`selectById` 命中就不接力
 
 ```java
-// ① 命中幂等型：不接力，直接返回"跳过"的原因（链到此结束，后续节点一个都不跑）
 @Service
-public class OrderIdempotentNode extends ChainNode<VoucherOrder, OrderCreateContext, OrderCreateOutcome> {
-
+public class OrderIdempotentNode extends OrderNode {
     @Resource private VoucherOrderMapper voucherOrderMapper;
 
     @Override
-    public OrderCreateOutcome apply(VoucherOrder request, OrderCreateContext context) throws Exception {
-        if (voucherOrderMapper.selectById(request.getId()) != null) {          // 查
-            log.info("重复消费订单消息，按订单 ID 幂等返回 orderId={}", request.getId());
-            return OrderCreateOutcome.SKIPPED_DUPLICATE_ORDER;                 // 不接力 = 提前结束
+    public OrderCreateOutcome apply(VoucherOrder order, OrderCreateContext ctx) throws Exception {
+        if (voucherOrderMapper.selectById(order.getId()) != null) {
+            return OrderCreateOutcome.SKIPPED_DUPLICATE_ORDER;   // 不调 next = 结束
         }
-        return next(request, context);                                        // 接力给下一跳
+        return next(order, ctx);                                  // 调 next = 继续
     }
 }
 ```
 
-```java
-// ② 申请资源型：把"要还的东西"写进上下文，自己不负责释放
-@Service
-public class UserLockNode extends ChainNode<VoucherOrder, OrderCreateContext, OrderCreateOutcome> {
+② 用户锁：拿到锁写进 Context，自己不负责释放
 
+```java
+@Service
+public class UserLockNode extends OrderNode {
     @Resource private RedissonClient redissonClient;
 
     @Override
-    public OrderCreateOutcome apply(VoucherOrder request, OrderCreateContext context) throws Exception {
-        RLock lock = redissonClient.getLock(RedisConstants.LOCK_ORDER_KEY + request.getUserId());
+    public OrderCreateOutcome apply(VoucherOrder order, OrderCreateContext ctx) throws Exception {
+        RLock lock = redissonClient.getLock(RedisConstants.LOCK_ORDER_KEY + order.getUserId());
         if (!lock.tryLock()) {
-            throw new IllegalStateException("用户订单并发锁获取失败");            // 拿不到锁 = 系统级失败
+            throw new IllegalStateException("用户订单并发锁获取失败");
         }
-        context.setUserLock(lock);                                            // 写上下文：交给编排层释放
-        return next(request, context);                                        // 接力
+        ctx.setUserLock(lock);          // 交给编排层 finally 释放
+        return next(order, ctx);
     }
 }
 ```
 
-> 为什么锁不在节点里 `unlock`？因为锁的生命周期要覆盖**整条链**（后面的扣库存、落库都在锁内），而节点只负责"自己的那一步"。谁申请、谁的生命周期更长，谁释放——所以放在编排层 `finally`。
+③ 用户 + 券查重：排除已取消（status=4），允许取消后重抢
 
 ```java
-// ③ 抛异常型：业务不一致 = 中断链路 + 事务回滚 + MQ 重试
 @Service
-public class StockDeductNode extends ChainNode<VoucherOrder, OrderCreateContext, OrderCreateOutcome> {
-
-    @Resource private ISeckillVoucherService seckillVoucherService;
-
-    @Override
-    public OrderCreateOutcome apply(VoucherOrder request, OrderCreateContext context) throws Exception {
-        boolean stockUpdated = seckillVoucherService.update(
-                new LambdaUpdateWrapper<SeckillVoucher>()
-                        .eq(SeckillVoucher::getVoucherId, request.getVoucherId())
-                        .gt(SeckillVoucher::getStock, 0)                 // 条件：stock > 0
-                        .setSql("stock = stock - 1"));                   // 在 SQL 里做减法
-        if (!stockUpdated) {
-            throw new IllegalStateException("数据库库存与 Redis 预扣状态不一致");   // 影响 0 行 → 不一致
-        }
-        return next(request, context);                                   // 接力
-    }
-}
-```
-
-```java
-// ④ 终点型：不再接力，直接产出整条链的结果（结果会沿调用栈一层层带回编排层）
-@Service
-public class SaveOrderNode extends ChainNode<VoucherOrder, OrderCreateContext, OrderCreateOutcome> {
-
+public class UserVoucherIdempotentNode extends OrderNode {
     @Resource private VoucherOrderMapper voucherOrderMapper;
 
     @Override
-    public OrderCreateOutcome apply(VoucherOrder request, OrderCreateContext context) {
-        voucherOrderMapper.insert(request);
-        return OrderCreateOutcome.CREATED;                                // 终点产出结果，不调 next()
+    public OrderCreateOutcome apply(VoucherOrder order, OrderCreateContext ctx) throws Exception {
+        Long duplicated = voucherOrderMapper.selectCount(new LambdaQueryWrapper<VoucherOrder>()
+                .eq(VoucherOrder::getUserId, order.getUserId())
+                .eq(VoucherOrder::getVoucherId, order.getVoucherId())
+                .ne(VoucherOrder::getStatus, 4));
+        if (duplicated != null && duplicated > 0) {
+            return OrderCreateOutcome.SKIPPED_DUPLICATE_USER_VOUCHER;
+        }
+        return next(order, ctx);
     }
 }
 ```
 
-结果用枚举而不是 `boolean`（`OrderCreateOutcome.java`，20 行）：
+④ 条件扣库存：影响 0 行 = Redis 预扣与数据库不一致
 
-| 取值 | 含义 | 谁产出 |
-| --- | --- | --- |
-| `CREATED` | 正常创建：扣库存 + 落库都完成 | `SaveOrderNode`（终点） |
-| `SKIPPED_DUPLICATE_ORDER` | 同一条消息被重复投递（订单 ID 相同） | `OrderIdempotentNode` |
-| `SKIPPED_DUPLICATE_USER_VOUCHER` | 同一用户对同一张券已有有效订单 | `UserVoucherIdempotentNode` |
+```java
+@Service
+public class StockDeductNode extends OrderNode {
+    @Resource private ISeckillVoucherService seckillVoucherService;
 
-**4.5 装配 + 判环：顺序与防护一次做完**（`service/order/OrderCreateChainConfig.java` 全文，33 行）
+    @Override
+    public OrderCreateOutcome apply(VoucherOrder order, OrderCreateContext ctx) throws Exception {
+        boolean updated = seckillVoucherService.update(
+                new LambdaUpdateWrapper<SeckillVoucher>()
+                        .eq(SeckillVoucher::getVoucherId, order.getVoucherId())
+                        .gt(SeckillVoucher::getStock, 0)
+                        .setSql("stock = stock - 1"));
+        if (!updated) {
+            throw new IllegalStateException("数据库库存与 Redis 预扣状态不一致");
+        }
+        return next(order, ctx);
+    }
+}
+```
+
+⑤ 落库：终点，不调 `next()`
+
+```java
+@Service
+public class SaveOrderNode extends OrderNode {
+    @Resource private VoucherOrderMapper voucherOrderMapper;
+
+    @Override
+    public OrderCreateOutcome apply(VoucherOrder order, OrderCreateContext ctx) {
+        voucherOrderMapper.insert(order);
+        return OrderCreateOutcome.CREATED;
+    }
+}
+```
+
+顺序有讲究：**查重最便宜放最前 → 用户锁串行化 → 业务查重 → 动数据库资源 → 落库**（`OrderCreateChainConfig.java:25` 的注释同款）。
+
+**4.4 装配 + 判环：顺序只写一次**（`OrderCreateChainConfig.java:19-31`）
 
 ```java
 @Configuration
@@ -4592,100 +4632,76 @@ public class OrderCreateChainConfig {
 
     @Bean
     public Chain<VoucherOrder, OrderCreateContext, OrderCreateOutcome> orderCreateChain(
-            OrderIdempotentNode orderIdempotentNode,
+            OrderIdempotentNode orderIdempotentNode,          // ← Spring 按类型注入，不是 new
             UserLockNode userLockNode,
             UserVoucherIdempotentNode userVoucherIdempotentNode,
             StockDeductNode stockDeductNode,
             SaveOrderNode saveOrderNode) {
-        // 顺序 = 业务语义：先查重（最便宜）→ 再串行化 → 再业务查重 → 再动数据库资源
         orderIdempotentNode.setNext(userLockNode)
                 .setNext(userVoucherIdempotentNode)
                 .setNext(stockDeductNode)
                 .setNext(saveOrderNode);
-        return Chain.assemble(orderIdempotentNode);      // 串完立刻静态判环，写错启动就失败
+        return Chain.assemble(orderIdempotentNode);   // 启动时走一遍 next，成环直接起不来
     }
 }
 ```
 
-**4.6 调用：编排层只留四件事**（`VoucherOrderServiceImpl.java:134-148`）
+节点变量从哪来：**5 个节点都标了 `@Service`，是 Spring 单例；这里只是把它们声明成 `@Bean` 方法的形参，Spring 启动时按类型注入**。整条链没有一处 `new XxxNode()`。
+
+`assemble` 的判环只有 5 行：沿 `next` 遍历，用 `IdentityHashMap` 按对象身份记录走过的节点，重访即抛 `责任链装配成环：a -> b -> a`。链是静态结构，**启动时判一次，运行期零成本**；树是动态结构、必须每轮判，区别见附录 A.4。
+
+**4.5 调用：编排层只做三件事**（`VoucherOrderServiceImpl.java:134-148`）
 
 ```java
-@Override
-@Transactional(rollbackFor = Exception.class)                     // ① 事务边界
-public void createVoucherOrder(VoucherOrder voucherOrder) {
-    OrderCreateContext context = new OrderCreateContext(voucherOrder);   // ② 一次请求一个上下文
+@Transactional(rollbackFor = Exception.class)
+public void createVoucherOrder(VoucherOrder order) {
+    OrderCreateContext ctx = new OrderCreateContext(order);
     try {
-        OrderCreateOutcome outcome = orderCreateChain.execute(voucherOrder, context);   // ③ 跑链，拿回结果
-        log.info("订单创建链执行完成 orderId={}, outcome={}", voucherOrder.getId(), outcome);
-    } catch (RuntimeException e) {
-        throw e;                                                     // 运行时异常原样抛（保持原口径）
-    } catch (Exception e) {
-        throw new IllegalStateException("订单创建链执行失败 orderId=" + voucherOrder.getId(), e);
+        OrderCreateOutcome outcome = orderCreateChain.execute(order, ctx);
+        log.info("订单创建链执行完成 orderId={}, outcome={}", order.getId(), outcome);
     } finally {
-        context.releaseLock();                                       // ④ 资源统一在编排层释放
+        ctx.releaseLock();          // 锁在编排层释放，节点只负责申请
     }
 }
 ```
 
-**4.7 执行链路（对照代码看）**
+一句话：**事务在编排层、顺序在装配层、单步逻辑在节点里**。锁由编排层释放，生命周期才能覆盖整条链。
+
+**4.6 一次执行：从 execute 到事务提交**
 
 ```text
-createVoucherOrder(order)                                    ← 事务开始，new OrderCreateContext
-  → ① OrderIdempotentNode       selectById 命中？
-                                 命中 → 不接力，返回 SKIPPED_DUPLICATE_ORDER（事务正常提交）
-                                 未命中 → next() → ②
-  → ② UserLockNode              tryLock 失败？
-                                 失败 → throw（回滚 + MQ 重试）
-                                 成功 → 锁写进 Context → next() → ③
-  → ③ UserVoucherIdempotentNode 已有有效订单？
-                                 有 → 不接力，返回 SKIPPED_DUPLICATE_USER_VOUCHER（finally 释放锁）
-                                 无 → next() → ④
-  → ④ StockDeductNode           stock-1 影响 0 行？
-                                 是 → throw（回滚 + MQ 重试）
-                                 影响 1 行 → next() → ⑤
-  → ⑤ SaveOrderNode             insert 订单 → return CREATED（终点，不接力）
-  → 结果沿调用栈带回 execute() → 编排层打日志 → finally 释放锁 → 事务提交
+createVoucherOrder(order)                        ← 事务开始，new Context
+  → chain.execute(order, ctx)
+      → ① OrderIdempotentNode.apply
+           命中 → return SKIPPED_DUPLICATE_ORDER
+           未命中 → next() → ②
+      → ② UserLockNode.apply
+           tryLock 失败 → throw
+           成功 → 锁写进 ctx → next() → ③
+      → ③ UserVoucherIdempotentNode.apply
+           已有有效订单 → return SKIPPED_DUPLICATE_USER_VOUCHER
+           否则 → next() → ④
+      → ④ StockDeductNode.apply
+           影响 0 行 → throw
+           影响 1 行 → next() → ⑤
+      → ⑤ SaveOrderNode.apply
+           insert → return CREATED
+  ← 结果沿调用栈原路返回 execute()
+  → log.info(outcome)
+  → finally ctx.releaseLock()
+  → 方法返回 → 事务提交（抛异常则回滚）
 ```
 
-**4.8 为什么判环放在装配期（链与树最本质的区别）**
+四种结局：
 
-链和树都要防"绕圈"，但**防护时机完全不同**，这正是一道高频追问：
+| 结局 | 谁产生 | 后面的节点 | 事务 | 锁 |
+| --- | --- | --- | --- | --- |
+| `CREATED` | ⑤ | 无 | 提交 | finally 释放 |
+| `SKIPPED_DUPLICATE_ORDER` | ① | 不执行 | 提交（无写操作） | 没加锁，`releaseLock()` 空转 |
+| `SKIPPED_DUPLICATE_USER_VOUCHER` | ③ | ④⑤ 不执行 | 提交（无写操作） | finally 释放 |
+| `throw` | ②或④ | 不执行 | 回滚 | finally 释放 |
 
-| | 责任链（本项目） | 规则树（本项目） |
-| --- | --- | --- |
-| 下一跳由谁决定 | `setNext` 在**启动装配时**决定，不依赖运行时数据 | `next()` 在**运行时**按订单状态决定 |
-| 结构性质 | **静态**：装配完成后不可变（`setNext` 只允许一次） | **动态**：每次运行的路径都可能不同 |
-| 环从哪来 | 只可能来自"装配写错" | 装配写错 **或** 数据驱动的分支绕回 |
-| 判环时机 | **装配期一次**（`Chain.assemble`） | **每轮运行**（`FlowEngine.run` 里的 `visited`） |
-| 判环成本 | 启动时一次遍历，运行期为零 | 每次运行一个 `IdentityHashMap` 集合 |
-| 额外防护 | 无（链长在装配期就确定了） | 可配置步数上限（兜"合法但病态的长路径"） |
-| 报错样例 | `责任链装配成环：a -> b -> a` | `规则树检测到环：OrderLookupNode -> RepostNode -> OrderLookupNode` |
-
-一句话答法：**"链是静态结构，判环在装配期做一次就够，运行期零成本；树是动态结构，环可能来自数据，必须每轮运行都判。"**
-
-判环逻辑本身两个地方是同一套写法（这也是刻意保持一致的）：
-
-```java
-Set<X> visited = Collections.newSetFromMap(new IdentityHashMap<X, Boolean>());   // 按对象身份，不是 equals
-```
-用 `IdentityHashMap` 而不是普通 `HashSet`，是因为节点没有重写 `equals/hashCode`——**按对象身份判断"是不是同一个节点实例"**才是这里要的语义，也避免了将来有人给节点加 `equals` 时判环悄悄失效。
-
-装配期判环由单测守着（`ChainTest`，7 例中的 3 例）：
-
-```java
-// ChainTest.java:94-99 —— 自环：setNext 指回自己，assemble 立刻失败
-a.setNext(a);
-IllegalStateException e = assertThrows(IllegalStateException.class, () -> Chain.assemble(a));
-assertTrue(e.getMessage().contains("责任链装配成环"), e.getMessage());
-assertTrue(e.getMessage().contains("a -> a"), e.getMessage());
-
-// ChainTest.java:106-111 —— 两节点互指：报错带完整环路 a -> b -> a
-a.setNext(b);
-b.setNext(a);
-assertTrue(e.getMessage().contains("a -> b -> a"), e.getMessage());
-```
-
-> 为什么值得写这三个用例？因为**装配期判环的价值就在于"启动即失败"**——如果它自己写错了（比如忘了 `visited.add` 的返回值判断），链路就会静默回到"运行时栈溢出"，所以必须有用例把它钉住。
+> 注意：`finally` 在方法体内，事务提交发生在方法返回之后——**锁会先释放、事务后提交**。这是已知窗口，详见"6. 边界"里的追问。
 
 #### 5. 为什么这么重构（对比表）
 
@@ -4727,21 +4743,115 @@ assertTrue(e.getMessage().contains("a -> b -> a"), e.getMessage());
 | 节点抛异常，MQ 侧会怎样？ | `createVoucherOrder` 在事务里抛异常 → 事务回滚 → 异常冒泡到 `SeckillOrderListener.onMessage`（`SeckillOrderListener.java:42-52`）→ MQ 按消费重试策略重投同一条消息。因为重试的是**同一条消息（同订单 ID）**，重试时会被节点 1 幂等拦下或继续走完，不会产生重复订单。另外 Redis 预扣已经发生，若重试最终失败，由对账任务兜底处置（对账的处置逻辑见 5.2）。 |
 | 链执行完就代表订单一定落库了吗？ | 不代表。接口返回 `Result.ok(orderId)` 的语义是"通过 Redis 预扣并进入 MQ 排队"（`VoucherOrderServiceImpl.java:73-75` 的注释写明），真正落库发生在消费端这条链走完之后。这是"异步削峰"的固有代价，也是必须有 5.2 那套对账的原因。 |
 
+
+#### 附录 A：完整实现与细节（正文压缩掉的部分）
+
+> 正文已按"全貌 → 骨架 → 五个节点 → 装配 → 调用 → 一次执行"走完；这里补上下文、两道查重的区别和判环对比。
+
+**A.1 上下文：只放"过程中产生、后面还要用"的东西**（`OrderCreateContext.java`）
+
+```java
+@Data
+public class OrderCreateContext {
+
+    private final VoucherOrder order;   // 本次要落库的订单（只读，构造时传入）
+    private RLock userLock;             // UserLockNode 获取，编排层 finally 释放
+
+    /** 释放节点申请的锁；未加锁时是空操作（幂等提前结束的分支也能安全调用） */
+    public void releaseLock() {
+        if (userLock != null && userLock.isHeldByCurrentThread()) {
+            userLock.unlock();
+        }
+    }
+}
+```
+
+节点都是 Spring 单例，不持有请求级状态，一次调用的数据全在 Context 里——这是并发安全的前提。
+
+**A.2 两道查重：订单 ID vs 用户 + 券（最容易被追问）**
+
+| | 节点 1：订单 ID 幂等 | 节点 3：用户 + 券查重 |
+| --- | --- | --- |
+| 查什么 | `selectById(orderId)`（主键） | `count(userId, voucherId, status != 4)` |
+| 拦什么 | 同一条消息重复投递；对账用原订单 ID 重投 | 同一用户同一张券的**另一条**订单消息（不同订单 ID） |
+| 结果 | `SKIPPED_DUPLICATE_ORDER` | `SKIPPED_DUPLICATE_USER_VOUCHER` |
+| 为什么在这个位置 | 最便宜，放链头先挡掉 | 有并发窗口，必须放在用户锁之后 |
+| 取消单 | 不涉及 | `status=4` 不算重复，允许取消后重新抢（Redis 侧同步 SREM、回补库存） |
+
+少任何一道都不行：只有节点 1，拦不住"同一用户同一券的另一条订单"；只有节点 3，重复投递的消息会白跑一次锁和两次查库。
+
+**A.3 判环：链与树最本质的区别**
+
+| | 责任链（本项目） | 规则树（本项目） |
+| --- | --- | --- |
+| 下一跳由谁决定 | `setNext` 在**启动装配时**决定，不依赖运行时数据 | `next()` 在**运行时**按订单状态决定 |
+| 结构性质 | **静态**：装配完成后不可变 | **动态**：每次运行的路径都可能不同 |
+| 环从哪来 | 只可能来自"装配写错" | 装配写错 **或** 数据驱动的分支绕回 |
+| 判环时机 | **装配期一次**（`Chain.assemble`） | **每轮运行**（`FlowEngine.run`） |
+| 判环成本 | 启动时一次遍历，运行期为零 | 每次运行一个 `IdentityHashMap` 集合 |
+| 额外防护 | 无（链长在装配期就确定了） | 可配置步数上限（兜"合法但病态的长路径"） |
+| 报错样例 | `责任链装配成环：a -> b -> a` | `规则树检测到环：OrderLookupNode -> RepostNode -> OrderLookupNode` |
+
+一句话答法：**"链是静态结构，判环在装配期做一次就够，运行期零成本；树是动态结构，环可能来自数据，必须每轮运行都判。"**
+
+判环用 `IdentityHashMap` 而不是普通 `HashSet`：节点没有重写 `equals/hashCode`，按对象身份判断"是不是同一个节点实例"才是这里要的语义，也避免将来有人给节点加 `equals` 时判环悄悄失效。
+
+装配期判环由单测守着（`ChainTest`，7 例中的 3 例）：
+
+```java
+// ChainTest.java:94-99 —— 自环：setNext 指回自己，assemble 立刻失败
+a.setNext(a);
+IllegalStateException e = assertThrows(IllegalStateException.class, () -> Chain.assemble(a));
+assertTrue(e.getMessage().contains("责任链装配成环"), e.getMessage());
+assertTrue(e.getMessage().contains("a -> a"), e.getMessage());
+
+// ChainTest.java:106-111 —— 两节点互指：报错带完整环路 a -> b -> a
+a.setNext(b);
+b.setNext(a);
+assertTrue(e.getMessage().contains("a -> b -> a"), e.getMessage());
+```
+
+> 为什么值得写这三个用例？因为装配期判环的价值就在于"启动即失败"——如果它自己写错了（比如忘了 `visited.add` 的返回值判断），链路就会静默退回"运行时栈溢出"，必须有用例把它钉住。
+
 ---
 
 ### 5.2 规则树：对账处置重构（含判环与步数上限）
 
 > **简历原文（第 5 条后半）**：对账处置重构为规则树（含判环与步数上限）。
 
+**先说它处理什么（一句话 + 一张表）**
+
+对账任务扫到一条 `seckill:reservation:1001:2`（券 1001、用户 2），Hash 里有 `orderId`、`reservedAt`、`retryCount`。规则树只回答一件事：**这条预扣记录现在该做哪个动作**。
+
+| 查到的订单 | 该做什么 | 产出 |
+| --- | --- | --- |
+| 查无此单，且已过重投窗口（默认 30s） | 用原订单 ID 重投 MQ | `REPOSTED` |
+| 查无此单，还没到窗口 | 本轮不动 | `SKIPPED` |
+| `status=4`（已取消） | 释放 Redis 预扣、回补库存 | `RELEASED` |
+| `status=1/2`（待支付/已支付） | 补回一人一单名单、删除预扣记录 | `REPAIRED` |
+| 重投次数 ≥ 5 | 停止自动重试，转人工 | `FAILED_MANUAL` |
+
+所以它不是"算优惠"那种规则树，而是**单条记录的处置决策树**：一条记录进、一个结果出，中间按订单状态分叉。
+
 **面试话术（四段式：背景 → 剖析 → 构思 → 复盘，可直接背）**
 
-> **① 背景阐述**：秒杀链路的最终一致性兜底是 XXL-JOB 任务 `seckillReconcileJob`（`SeckillReconciliationTask.java:51-52`）。它扫描 Redis 里所有 `seckill:reservation:*` 预扣记录，逐条判断该做什么：订单没落库就重投 MQ、订单已取消就释放预扣、订单已落库就补回一人一单名单、还没到重投窗口就跳过。**一条记录要做一次多分支决策**，这是天然的决策树。
+> **① 背景**：秒杀订单是异步落库的，Redis 预扣和 MySQL 订单可能对不上，兜底是 XXL-JOB 的 `seckillReconcileJob`。它扫 `seckill:reservation:*`，逐条决策：订单没落库就重投 MQ、已取消就释放预扣、已落库就补回一人一单名单、没到重投窗口就跳过、重投超限就转人工。**一条记录一次多分支判断，天然是一棵树**。
 >
-> **② 问题剖析**：改造前这棵树是"隐性"的——单条记录的处置逻辑写在 `repairReservations()` 一个方法里，靠 5 个 `if`、3 个 `continue`、2 个 `catch` 拼出层级（全文见仓库里的改造对比文档）。最典型的是那个 `continue`：`if (order == null) { ... continue; }` 之后的"已取消 / 已落库"判断，缩进上看着像在 `order == null` 分支里，实际因为 `continue` 已经跳回循环，它是和 `order == null` **平级**的。读代码的人要在脑子里模拟执行才能还原控制流。另外还有三个后果：新增一种处置动作必须在 75 行嵌套里插代码，回归范围是整个方法；如果订单出现 `status=5`（退款中）这类新状态，会**静默落入 else** 被当作"已落库"去补标记，没有任何显式信号；失败统计散在四处手工置 `hasFailure`，新增分支极易漏标。
+> **② 剖析**：改造前这段写在 `repairReservations()` 一个方法里，75 行、5 个 `if`、3 个 `continue`。最坑的是 `continue`：`if (order == null) { ... continue; }` 后面的"已取消 / 已落库"判断，缩进上像在 `order == null` 里面，实际因为 `continue` 回到循环，和它是**平级**的；读代码要在脑子里模拟执行。另外两个后果：新增处置动作要往嵌套里插，回归整个方法；订单出现 `status=5`（退款中）会静默落进 `else`，被当"已落库"补标记，错了没有任何信号。
 >
-> **③ 构思实现**：把树从过程代码里"拎出来摆明"。自研一个约 120 行的规则树引擎 `com.hmdp.framework.rule`：`FlowNode` 只有两个方法——`process` 干活、`next` 决定下一跳（返回 `null` 表示终点），分支判断全部写在 `next()` 里；`AbstractFlowNode` 把"先补数据再干活"的节奏定死；`FlowEngine` 用 while 驱动全树。业务侧拆成 9 个节点，整棵树的**唯一岔路口**收敛到 `OrderLookupNode.next()` 三行。两个防护是重点：**判环**按对象身份在一次运行内记录访问过的节点，同一节点重访立即抛异常并打印环路路径（形如 `OrderLookupNode -> RepostNode -> OrderLookupNode`），第一次重访就拦下；**步数上限**可配置（默认 16，对账树显式传 16），只兜底"合法但病态的长路径"。失败语义也统一了：节点只 `throw` 不 `catch`，业务异常冒泡到任务循环按单条失败统计；结果统一收口成 `RepairOutcome` 枚举（`REPOSTED / RELEASED / REPAIRED / SKIPPED / FAILED_MANUAL`），任务从"成功/失败"升级为可分类计数。
+> **③ 构思（含选型）**：把树从过程代码里拎出来。选型先把四个方案排除掉——继续 if-else（控制流还是隐性，只是换了个方法藏）、责任链（链是"固定顺序、每步都过、一步不过就断"，这里一条记录只走**一个**分支）、状态机（订单状态是查出来的**输入**，不是流程自身的状态，概念错位）、Drools/Flowable（要 DSL/流程定义和运行时引擎，这里 6 个节点、3 个分支，杀鸡用牛刀）。最后选了自研约 120 行的规则树：`FlowNode` 两个方法，`process` 干活、`next` 返回下一跳（`null` 表示终点），分支判断全写在 `next()` 里；`AbstractFlowNode` 把"先补数据再干活"的节奏定死；`FlowEngine` 用 while 驱动。业务拆 6 个节点：`ReservationRootNode`（校验元数据）→ `OrderLookupNode`（查订单，三个分支）→ `RepostNode` / `ReleaseNode` / `RepairNode` → `ReconcileEndNode`。整棵树唯一的岔路口收敛在 `OrderLookupNode.next()` 的三个 `if`。两个防护：**判环**每次 run 用 `IdentityHashMap` 按对象身份记录访问过的节点，重访立即抛异常并打印路径；**步数上限**默认 16，兜"合法但病态的长路径"。结果统一收口成 `RepairOutcome` 五个值，任务从"成功/失败"升级为分类计数。
 >
-> **④ 复盘总结**：这点的价值不在性能，而在**让分支显式化 + 让扩展不动主干**。对账是长期在后台跑的兜底逻辑，最怕"顺手改了 else"埋雷；现在改分支先看 `next()`。诚实地说清代价：类数量 +12、调用栈多一层 `FlowEngine`、分支只有两三个的简单场景不该上规则树——本项目这一处有 7 个出口才值得；收益兑现的前提是"分支还会继续长"。
+> **④ 复盘**：价值不在性能，在**让分支显式化、让扩展不动主干**。对账是长期在后台跑的兜底逻辑，最怕"顺手改 else"埋雷；现在改分支先看 `next()`。诚实说代价：新增 12 个类（6 个节点 + 3 个引擎类 + 请求/上下文/结果）、多一层 `FlowEngine` 调用、分支只有两三个的简单场景不该上规则树——本项目这一处有 3 个分支、5 种结果且还会继续长，才值得。收益兑现的前提是"分支会继续长"。
+
+**选型对比（被追问"为什么不用 XX"时展开）**
+
+| 方案 | 优点 | 为什么本项目不选 |
+| --- | --- | --- |
+| 继续 if-else（抽小方法） | 零框架、改动快 | 分支仍靠 `continue` / `else` 隐性表达；新增状态会静默落 else；75 行方法回归面大 |
+| 责任链 | 顺序固定、节点独立 | 链要求"每步都过、一步不过就断"；这里一条记录只走一个分支，不是流水线 |
+| 状态机（Spring StateMachine） | 状态迁移显式 | 订单状态是**输入数据**，不是流程自身状态；要配状态/事件/迁移，概念错位 |
+| 规则引擎（Drools / Flowable） | 规则外置、可视化 | 要 DSL / 流程定义和运行时引擎、团队学习成本；6 个节点、3 个分支属于杀鸡用牛刀 |
+| **自研规则树（采用）** | `next()` 显式分叉、判环 + 步数上限、零依赖、可单测 | 要自己写约 120 行引擎；分支少的场景不划算 |
 
 #### 1. 这条在说什么
 
@@ -4823,6 +4933,42 @@ flowchart TD
     P -->|"syncSend 抛异常"| E2["throw 任务循环 catch，记 hasFailure"]
 ```
 
+6 个节点按功能分四类（1 入口 + 1 决策 + 3 处置 + 1 收口），**箭头上的文字就是分叉条件**：
+
+```mermaid
+flowchart TD
+    subgraph IN["入口校验（1 个）"]
+        R["ReservationRootNode<br/>解析并校验预扣元数据"]
+    end
+    subgraph DEC["决策分叉（1 个）"]
+        L{"OrderLookupNode<br/>selectById(orderId)"}
+    end
+    subgraph ACT["处置动作（3 个）"]
+        P["RepostNode<br/>重投 / 跳过 / 转人工<br/>REPOSTED / SKIPPED / FAILED_MANUAL"]
+        S["ReleaseNode<br/>释放预扣 + 回补库存<br/>RELEASED"]
+        F["RepairNode<br/>补回名单 + 删预扣记录<br/>REPAIRED"]
+    end
+    subgraph FIN["结果收口（1 个）"]
+        E["ReconcileEndNode<br/>返回 RepairOutcome"]
+    end
+
+    R --> L
+    L -->|"order == null（未落库）"| P
+    L -->|"status == 4（已取消）"| S
+    L -->|"其他状态（已落库）"| F
+    P --> E
+    S --> E
+    F --> E
+```
+
+三个处置动作分别在什么条件下触发、具体做什么：
+
+| 处置节点 | 触发条件 | 具体动作 | 产出 |
+| --- | --- | --- | --- |
+| `RepostNode` | 订单 `order == null`（Redis 有预扣，MySQL 没单） | 已过重投窗口（30s）→ 用原订单 ID 重投 MQ；未到窗口 → 不动；重投 ≥ 5 次 → 停自动重试、转人工 | `REPOSTED` / `SKIPPED` / `FAILED_MANUAL` |
+| `ReleaseNode` | `order.status == 4`（订单已取消） | 执行 `seckill_rollback.lua`：`SREM` 名单、库存 `+1`、删预扣记录 | `RELEASED` |
+| `RepairNode` | 其他状态（待支付/已支付，订单已落库） | `SADD` 补回一人一单名单、`DEL` 预扣记录 | `REPAIRED` |
+
 节点职责表：
 
 | # | 节点 | 输入（从哪来） | 动作（真实代码） | 出口 |
@@ -4864,144 +5010,375 @@ while (cursor.hasNext()) {
 4. 一次请求一个 Context，在循环里 `new`（`SeckillReconciliationTask.java:87`）；
 5. 引擎按访问标记判环，并用可配置步数上限兜底路径爆炸。
 
-#### 4. 引擎核心代码：三个类，可整包搬走
+#### 4. 引擎与节点：从启动到一次对账（完整流程）
 
-> 读法：**4.1~4.3 是引擎**（三个类型、共 131 行，去掉业务后原样可搬到别的项目）；**4.4 调用**；**4.5 执行链路**。
-> 业务侧节点（根节点、岔路口、三个分支、收口）在第 7 节。
+> 按"全貌 → 骨架 → 节点与装配 → 调用 → 一次执行"走一遍，读完要能回答三个问题：**树是谁建的、下一跳怎么定、一条预扣记录怎么跑完**。
+> 业务侧 6 个节点的代码也在这一节，第 7 节只保留失败语义与设计点。
 
-**4.1 节点契约**（`framework/rule/FlowNode.java` 全文，22 行）
+**4.1 全貌：三张关系图**
+
+启动期（Spring 容器）：
+
+```text
+@ComponentScan
+  ├─ new ReconcileEndNode()          终点，next() 返回 null
+  ├─ new RepairNode()                @Resource ReconcileEndNode
+  ├─ new ReleaseNode()               @Resource ReconcileEndNode
+  ├─ new RepostNode()                @Resource ReconcileEndNode
+  ├─ new OrderLookupNode()           @Resource Repost / Release / Repair
+  └─ new ReservationRootNode()       @Resource OrderLookupNode
+          │
+          ▼
+没有集中装配代码：每个节点用 @Resource 注入它的下一跳，next() 直接返回该字段
+  Root → OrderLookup → {Repost, Release, Repair} → End
+```
+
+运行期（XXL-JOB 每次触发）：
+
+```text
+SeckillReconciliationTask
+  └─ SCAN seckill:reservation:*  → 逐条记录
+       └─ FlowEngine.run(root, request, context, 16)
+            └─ while (node != null) { node.process(...); node = node.next(...); }
+```
+
+节点之间（引用在字段里，分支在 `next()` 里）：
+
+```text
+ReservationRootNode ──next()──► OrderLookupNode ──next()──┬── order == null ──► RepostNode ──► End
+                                                          ├── status == 4 ───► ReleaseNode ──► End
+                                                          └── 其他 ──────────► RepairNode ──► End
+```
+
+**4.2 骨架：一个接口 + 一个抽象类 + 一个引擎**
+
+① `FlowNode`：节点只有两个方法（`framework/rule/FlowNode.java`）
 
 ```java
 public interface FlowNode<T, C, R> {
 
-    /** 本节点业务：查数据、拦异常、写上下文。 */
-    R process(T request, C context) throws Exception;
+    R process(T request, C context) throws Exception;               // 干活
 
-    /** 下一跳：返回 null 表示到达终点。分支判断写在这里。 */
-    FlowNode<T, C, R> next(T request, C context) throws Exception;
+    FlowNode<T, C, R> next(T request, C context) throws Exception;  // 下一跳，null = 终点
 
-    /** 节点名称：用于判环与超限异常中的路径展示，默认取类名，可重写。 */
-    default String name() {
-        return getClass().getSimpleName();
-    }
+    default String name() { return getClass().getSimpleName(); }    // 报错路径用
 }
 ```
 
-`next()` 返回的是**对象引用**——这既是"分支显式化"的来源（分支不再是藏起来的 `continue`），也是**必须判环**的原因：编译器管不了对象引用指回自己。
-
-**4.2 抽象节点：把"先补数据、再干活"的节奏定死**（`framework/rule/AbstractFlowNode.java` 全文，20 行）
+② `AbstractFlowNode`：把"先补数据、再干活"的节奏定死（`AbstractFlowNode.java`）
 
 ```java
 public abstract class AbstractFlowNode<T, C, R> implements FlowNode<T, C, R> {
 
     @Override
     public R process(T request, C context) throws Exception {
-        loadData(request, context);         // 钩子：默认空；需要并行预加载的节点才重写
-        return handle(request, context);    // 子类只写这一块
+        loadData(request, context);          // 钩子：默认空
+        return handle(request, context);     // 子类只写这里
     }
 
-    /** 钩子：默认空；需要并行预加载数据的节点才重写。 */
-    protected void loadData(T request, C context) throws Exception {
-    }
+    protected void loadData(T request, C context) throws Exception { }
 
-    /** 本节点业务：子类必填。 */
     protected abstract R handle(T request, C context) throws Exception;
 }
 ```
 
-本项目的对账节点都没有重写 `loadData`（查库都写在 `handle` 里），但钩子留着——将来某个节点要并行预加载（比如同时查订单和券）时，不用改引擎、也不用改其他节点。
-
-**4.3 引擎：`while` 驱动 + 两层防护**（`framework/rule/FlowEngine.java:22-60`，报错路径拼接见 `:63-88`）
+③ `FlowEngine`：while 驱动 + 判环 + 步数上限（`FlowEngine.java:39-60`）
 
 ```java
-/** 默认步数上限：仅作路径爆炸的兜底，正常树的最长路径远小于该值 */
-public static final int DEFAULT_MAX_STEPS = 16;
-
-/** 使用默认步数上限运行规则树 */
-public static <T, C, R> R run(FlowNode<T, C, R> start, T request, C context) throws Exception {
-    return run(start, request, context, DEFAULT_MAX_STEPS);
-}
-
 public static <T, C, R> R run(FlowNode<T, C, R> start, T request, C context, int maxSteps) throws Exception {
-    if (maxSteps <= 0) {
-        throw new IllegalArgumentException("maxSteps 必须为正数：" + maxSteps);       // ⓪ 配置写错就地挡掉
-    }
-    Set<FlowNode<T, C, R>> visited = Collections.newSetFromMap(
-            new IdentityHashMap<FlowNode<T, C, R>, Boolean>());                      // 按"对象身份"记录
-    List<FlowNode<T, C, R>> path = new ArrayList<>();                                // 记录路径供报错
-
+    Set<FlowNode<T, C, R>> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    List<FlowNode<T, C, R>> path = new ArrayList<>();
     FlowNode<T, C, R> node = start;
     R result = null;
+
     while (node != null) {
-        if (!visited.add(node)) {                                                    // ① 判环
+        if (!visited.add(node)) {                       // 判环：按对象身份，重访即报错
             throw new IllegalStateException("规则树检测到环：" + loopPath(path, node));
         }
-        if (path.size() >= maxSteps) {                                               // ② 步数上限
-            throw new IllegalStateException("规则树超过步数上限（" + maxSteps + " 步）：" + pathNames(path));
+        if (path.size() >= maxSteps) {                  // 步数上限：兜路径爆炸
+            throw new IllegalStateException("规则树超过步数上限（" + maxSteps + " 步）");
         }
         path.add(node);
-        result = node.process(request, context);      // 本节点干活
-        node = node.next(request, context);           // 决定下一跳（分支在这里）
+        result = node.process(request, context);        // 本节点干活
+        node = node.next(request, context);             // 决定下一跳
     }
-    return result;                                     // 终点产出的结果
+    return result;                                      // 终点产出
 }
 ```
 
-报错信息不能只说"出错了"——两个辅助方法负责把**路径**拼出来：
+默认上限 `DEFAULT_MAX_STEPS = 16`；`loopPath` / `pathNames` 只负责把路径拼进异常信息，不参与流程。
+
+**4.3 节点与装配：下一跳就是字段**
+
+先看两个数据载体，节点之间只通过它们通信：
 
 ```java
-/** 从重复节点在路径中上一次出现的位置开始拼接环路，例如 a -> b -> a */
-private static <T, C, R> String loopPath(List<FlowNode<T, C, R>> path, FlowNode<T, C, R> repeat) {
-    int from = 0;
-    for (int i = 0; i < path.size(); i++) {
-        if (path.get(i) == repeat) { from = i; break; }
-    }
-    StringBuilder sb = new StringBuilder();
-    for (int i = from; i < path.size(); i++) {
-        sb.append(path.get(i).name()).append(" -> ");
-    }
-    return sb.append(repeat.name()).toString();
+/** 单条预扣记录的原始输入：Redis Key + Hash 字段，只读。 */
+public class ReservationRequest {
+    public static final String ORDER_ID_FIELD      = "orderId";
+    public static final String USER_ID_FIELD       = "userId";
+    public static final String VOUCHER_ID_FIELD    = "voucherId";
+    public static final String RESERVED_AT_FIELD   = "reservedAt";
+    public static final String RETRY_COUNT_FIELD   = "retryCount";
+    public static final String LAST_RETRY_AT_FIELD = "lastRetryAt";
+    private final String reservationKey;
+    private final Map<Object, Object> fields;       // 不可变，只有读方法
 }
-
-/** 拼接已访问的节点路径，用于超限时的诊断信息 */
-private static <T, C, R> String pathNames(List<FlowNode<T, C, R>> path) { /* a -> b -> c ... */ }
 ```
-
-这也是 `FlowNode.name()` 存在的唯一理由：异常信息里要能直接读出"环在哪"（默认取类名，业务节点不用重写；单测里的假节点才重写成短名）。两层防护的分工与设计意图见第 5 节。
-
-**4.4 调用：任务只负责扫描、驱动、统计**（`listener/SeckillReconciliationTask.java`）
 
 ```java
-private static final int RECONCILE_MAX_STEPS = 16;                     // :39 这棵树显式声明自己的上限
-
-// 单条记录：从根节点跑完整棵树，拿回处置结果
-RepairOutcome outcome = FlowEngine.run(
-        reservationRootNode,
-        request,
-        context,
-        RECONCILE_MAX_STEPS);                                          // :88-92
+/** 一次对账的上下文：节点写，后面的节点与任务读。 */
+@Data
+public class ReservationContext {
+    private Long orderId;          // ReservationRootNode 写入
+    private Long userId;
+    private Long voucherId;
+    private Long reservedAt;
+    private VoucherOrder order;    // OrderLookupNode 写入
+    private RepairOutcome outcome; // 处置节点写入，终点返回
+}
 ```
 
-任务本身不做任何分支判断——它只做三件事：`SCAN` 拉出待对账记录、把每条记录交给引擎、按返回的 `RepairOutcome` 分类计数。
+节点是 Spring 单例，**请求级数据只能放 Context，不能放节点成员变量**——否则并发跑对账会串数据。
 
-**4.5 执行链路（对照代码看）**
+① 根节点：校验元数据，固定进岔路口（`ReservationRootNode.java`）
+
+```java
+@Service
+public class ReservationRootNode extends AbstractFlowNode<ReservationRequest, ReservationContext, RepairOutcome> {
+
+    @Resource
+    private OrderLookupNode orderLookupNode;              // 下一跳：注入，不是 new
+
+    @Override
+    protected RepairOutcome handle(ReservationRequest request, ReservationContext context) {
+        context.setOrderId(request.longField(ReservationRequest.ORDER_ID_FIELD));
+        context.setUserId(request.longField(ReservationRequest.USER_ID_FIELD));
+        context.setVoucherId(request.longField(ReservationRequest.VOUCHER_ID_FIELD));
+        context.setReservedAt(request.longField(ReservationRequest.RESERVED_AT_FIELD));
+        if (context.getOrderId() == null || context.getUserId() == null
+                || context.getVoucherId() == null || context.getReservedAt() == null) {
+            throw new IllegalStateException("秒杀预扣元数据不完整 reservationKey=" + request.getReservationKey());
+        }
+        return null;
+    }
+
+    @Override
+    public FlowNode<ReservationRequest, ReservationContext, RepairOutcome> next(
+            ReservationRequest request, ReservationContext context) {
+        return orderLookupNode;
+    }
+}
+```
+
+② 岔路口：查订单 + 三行分支（`OrderLookupNode.java`）
+
+```java
+@Service
+public class OrderLookupNode extends AbstractFlowNode<ReservationRequest, ReservationContext, RepairOutcome> {
+
+    @Resource private RepostNode repostNode;
+    @Resource private ReleaseNode releaseNode;
+    @Resource private RepairNode repairNode;
+    @Resource private VoucherOrderMapper voucherOrderMapper;
+
+    @Override
+    protected RepairOutcome handle(ReservationRequest request, ReservationContext context) {
+        context.setOrder(voucherOrderMapper.selectById(context.getOrderId()));
+        return null;
+    }
+
+    @Override
+    public FlowNode<ReservationRequest, ReservationContext, RepairOutcome> next(
+            ReservationRequest request, ReservationContext context) {
+        if (context.getOrder() == null) {
+            return repostNode;                                        // 未落库
+        }
+        if (Integer.valueOf(4).equals(context.getOrder().getStatus())) {
+            return releaseNode;                                       // 已取消
+        }
+        return repairNode;                                            // 已落库
+    }
+}
+```
+
+③ 三个处置节点：只写 `handle`，`next()` 都固定返回终点
+
+```java
+// RepostNode：未落库 → 重投 / 跳过 / 转人工
+@Override
+protected RepairOutcome handle(ReservationRequest request, ReservationContext context) {
+    long retryCount = currentRetryCount(request);
+    if (retryCount >= maxRetryCount) {
+        taskCompensationRecorder.markFailed(TaskCompensation.BIZ_TYPE_ORDER_CREATE, context.getOrderId(), "自动重投超过上限");
+        context.setOutcome(RepairOutcome.FAILED_MANUAL);
+        return null;
+    }
+    if (!shouldRetry(request, context.getReservedAt())) {
+        context.setOutcome(RepairOutcome.SKIPPED);
+        return null;
+    }
+    VoucherOrder retryOrder = new VoucherOrder()
+            .setId(context.getOrderId())
+            .setUserId(context.getUserId())
+            .setVoucherId(context.getVoucherId());
+    try {
+        rocketMQTemplate.syncSend(orderTopic, JSONUtil.toJsonStr(retryOrder), 3000);   // 复用原订单 ID
+    } catch (Exception e) {
+        throw new IllegalStateException("秒杀订单自动补偿重投失败", e);
+    }
+    long newRetryCount = retryCount + 1;
+    stringRedisTemplate.opsForHash().increment(
+            request.getReservationKey(), ReservationRequest.RETRY_COUNT_FIELD, 1);
+    stringRedisTemplate.opsForHash().put(
+            request.getReservationKey(), ReservationRequest.LAST_RETRY_AT_FIELD,
+            String.valueOf(Instant.now().getEpochSecond()));
+    taskCompensationRecorder.markRetrying(TaskCompensation.BIZ_TYPE_ORDER_CREATE, context.getOrderId(), (int) retryCount + 1, null);
+    context.setOutcome(RepairOutcome.REPOSTED);
+    return null;
+}
+```
+
+```java
+// ReleaseNode：已取消 → 执行回滚 Lua（SREM 名单 + 库存 +1 + 删预扣记录）
+@Override
+protected RepairOutcome handle(ReservationRequest request, ReservationContext context) {
+    Long released = stringRedisTemplate.execute(
+            ROLLBACK_SCRIPT,
+            Arrays.asList(
+                    SECKILL_STOCK_KEY + context.getVoucherId(),
+                    SECKILL_ORDER_KEY + context.getVoucherId(),
+                    SECKILL_RESERVATION_KEY + context.getVoucherId() + ":" + context.getUserId()),
+            context.getUserId().toString());
+    if (released == null) {
+        throw new IllegalStateException("已取消订单的 Redis 预扣释放失败");
+    }
+    taskCompensationRecorder.markSuccess(TaskCompensation.BIZ_TYPE_ORDER_CREATE, context.getOrderId());
+    context.setOutcome(RepairOutcome.RELEASED);
+    return null;
+}
+```
+
+```java
+// RepairNode：已落库 → 补回一人一单名单 + 删预扣记录
+@Override
+protected RepairOutcome handle(ReservationRequest request, ReservationContext context) {
+    stringRedisTemplate.opsForSet().add(
+            RedisConstants.SECKILL_ORDER_KEY + context.getVoucherId(),
+            context.getUserId().toString());
+    stringRedisTemplate.delete(request.getReservationKey());
+    taskCompensationRecorder.markSuccess(TaskCompensation.BIZ_TYPE_ORDER_CREATE, context.getOrderId());
+    context.setOutcome(RepairOutcome.REPAIRED);
+    return null;
+}
+```
+
+三个处置节点的 `next()` 都是一行：
+
+```java
+@Override
+public FlowNode<ReservationRequest, ReservationContext, RepairOutcome> next(...) {
+    return reconcileEndNode;
+}
+```
+
+④ 终点：把上下文里的结果交回引擎（`ReconcileEndNode.java`）
+
+```java
+@Service
+public class ReconcileEndNode extends AbstractFlowNode<ReservationRequest, ReservationContext, RepairOutcome> {
+
+    @Override
+    protected RepairOutcome handle(ReservationRequest request, ReservationContext context) {
+        return context.getOutcome();
+    }
+
+    @Override
+    public FlowNode<ReservationRequest, ReservationContext, RepairOutcome> next(...) {
+        return null;                        // null = 树到头，引擎返回 result
+    }
+}
+```
+
+**4.4 调用：任务只做三件事**（`SeckillReconciliationTask.java`）
+
+```java
+private static final int RECONCILE_MAX_STEPS = 16;          // 这棵树显式声明自己的上限
+
+// 扫描：SCAN seckill:reservation:*
+while (cursor.hasNext()) {
+    String reservationKey = cursor.next();
+    try {
+        Map<Object, Object> fields = stringRedisTemplate.opsForHash().entries(reservationKey);
+        ReservationContext context = new ReservationContext();
+        RepairOutcome outcome = FlowEngine.run(             // 驱动：一条记录跑完整棵树
+                reservationRootNode,
+                new ReservationRequest(reservationKey, fields),
+                context,
+                RECONCILE_MAX_STEPS);
+        logOutcome(reservationKey, outcome, context);        // 统计：按枚举分类打日志
+    } catch (Exception e) {
+        hasFailure = true;
+        log.error("处理秒杀预扣记录失败 reservationKey={}", reservationKey, e);
+    }
+}
+```
+
+任务本身**不做任何分支判断**：扫记录、交给引擎、按 `RepairOutcome` 分类。
+
+**4.5 一次执行：一条 reservation 的完整轨迹**
 
 ```text
-SeckillReconciliationTask.repairReservations()
-  → SCAN seckill:reservation:*  → 逐条构造 ReservationRequest（只读快照）
-    → FlowEngine.run(reservationRootNode, request, new ReservationContext(), 16)
-        → ReservationRootNode.process  校验元数据；不完整 → throw（按"单条失败"统计）
-          next() = OrderLookupNode
-        → OrderLookupNode.process      selectById 加载订单进上下文
-          next() = 订单为空 ? RepostNode : (status==4 ? ReleaseNode : RepairNode)   ★ 唯一岔路口
-        → RepostNode / ReleaseNode / RepairNode   各干一件事，并把 outcome 写进上下文
-          next() = ReconcileEndNode
-        → ReconcileEndNode.process     return context.getOutcome()
-          next() = null                 ★ 终点，引擎返回 result
-  → 任务按 outcome 分类计数（REPOSTED / RELEASED / REPAIRED / SKIPPED / FAILED_MANUAL）
+SCAN 到 seckill:reservation:1001:2
+  Hash: orderId=1758000000000000001  userId=2  voucherId=1001
+        reservedAt=1758000000（当前-45s）  retryCount=0  lastRetryAt=0
+  → new ReservationRequest(key, fields) + new ReservationContext()      ← ctx 此时全 null
+  → FlowEngine.run(Root, request, ctx, 16)                              ← visited={}, steps=0
+      → 第 1 轮  node=Root          visited={Root}             steps=1
+          Root.process            解析 4 个字段写入 ctx；有 null → throw
+          Root.next()             → OrderLookupNode
+      → 第 2 轮  node=OrderLookup   visited={Root,Lookup}      steps=2
+          OrderLookup.process     selectById(1758000000000000001) → null；ctx.order=null
+          OrderLookup.next()      ┬ order == null  → RepostNode      ← 未落库
+                                  ├ status == 4   → ReleaseNode     ← 已取消
+                                  └ 其他          → RepairNode      ← 已落库
+      → 第 3 轮  node=Repost        visited={Root,Lookup,Repost}  steps=3   （以 order==null 为例）
+          Repost.process          retryCount=0 < 5
+                                  now-reservedAt=45s ≥ 30s、lastRetryAt=0 → 允许重投
+                                  syncSend(seckill-order-topic, {原 orderId, userId, voucherId})
+                                  HINCRBY retryCount → 1；HSET lastRetryAt=now
+                                  账本 markRetrying(orderId, 1, nextExecute=now+60)
+                                  ctx.outcome=REPOSTED
+          Repost.next()           → ReconcileEndNode
+      → 第 4 轮  node=End           visited={…,End}            steps=4
+          End.process             return ctx.outcome → REPOSTED    ← 全树唯一结果产出点
+          End.next()              → null                           ← 树到头，while 退出
+      ← FlowEngine.run 返回 REPOSTED
+  → 任务 logOutcome(REPOSTED)：log.warn("订单未落库，已补偿重投")；hasFailure 不变
+  → 继续 SCAN 下一条
+
+同一条记录，第 2 轮查到的订单不同 → 第 3 轮换节点，其余轮次不变：
+  order == null     → Repost
+                        未到窗口        → ctx.outcome=SKIPPED（不发 MQ，无副作用）
+                        重投 ≥ 5 次     → markFailed + ctx.outcome=FAILED_MANUAL（转人工）
+                        到窗口且发送成功 → ctx.outcome=REPOSTED（MQ + retryCount+1 + 账本）
+  status == 4       → Release
+                        回滚 Lua：SREM 名单 / INCR 库存 / DEL 预扣记录
+                        Lua 返回 1      → ctx.outcome=RELEASED（库存 +1、名单移除）
+                        Lua 返回 0      → 已被释放过（幂等），仍 RELEASED（只删预扣记录）
+                        Lua 返回 null   → throw（Redis/脚本异常）
+  status != 4       → Repair
+                        SADD 补回一人一单名单 + DEL 预扣记录 → ctx.outcome=REPAIRED
+  以上三个节点 next() 都 → ReconcileEndNode
+
+异常出口（不进第 4 轮，异常冒泡到任务循环）：
+  Root 字段缺失         → throw 秒杀预扣元数据不完整     → hasFailure=true，log.error，继续下一条
+  Repost syncSend 失败  → throw 秒杀订单自动补偿重投失败 → 同上；本轮不记 REPOSTED，下一轮再试
+  Release Lua 返回 null → throw 已取消订单的预扣释放失败 → 同上
+  判环 / 超过 16 步     → throw 规则树检测到环 / 超过步数上限 → 同上，单条失败不影响其他记录
 ```
 
-整个链路里**只有一处 `if`**（`OrderLookupNode.next()` 的三行分支），其余节点都是"固定下一跳"。这就是"同一棵树摆到明面上"的实际含义。
+注意：这是 **`while` 循环推进，不是递归**——`process` 返回后引擎立刻进入下一轮，调用栈不增长；节点只负责“干活 + 指路”，结果由终点节点产出。
 
 #### 5. 判环与步数上限为什么必须有
 
@@ -5077,189 +5454,19 @@ Redis Key 拼接、MQ 发送参数（`orderTopic` + 3000ms 超时）、重试窗
 
 另外说明一点时间顺序：真值表证明的是 `a66fd1d` 那一次改造**当时**的等价性。之后 `990d72f`（补偿任务账本）在 `RepostNode` / `ReleaseNode` / `RepairNode` 里增加了账本写入，并新增了 `FAILED_MANUAL` 结果——那是**功能新增**，不是等价改造（见 5.3）。
 
-#### 7. 节点侧代码：一棵树只有一处岔路口
+#### 7. 失败语义与两个设计点
 
-> 口诀：**根节点校验 → 岔路口查库并决定去哪 → 分支节点各干一件事 → 收口节点产出结果**。
-> 引擎侧代码在第 4 节；这一节只看业务节点，每个节点都短到能一眼看完。
-
-**7.1 上下文：节点之间唯一的通信方式**
-
-```java
-/** 单条预扣记录的原始输入：Redis Key + Hash 字段，只读。 */
-public class ReservationRequest {
-    public static final String ORDER_ID_FIELD   = "orderId";
-    public static final String USER_ID_FIELD    = "userId";
-    public static final String VOUCHER_ID_FIELD = "voucherId";
-    public static final String RESERVED_AT_FIELD = "reservedAt";
-    public static final String RETRY_COUNT_FIELD = "retryCount";
-    public static final String LAST_RETRY_AT_FIELD = "lastRetryAt";
-    private final String reservationKey;
-    private final Map<Object, Object> fields;      // 不可变：只有读方法
-}
-```
-
-```java
-/**
- * 一次对账处理过程中的上下文：规则树节点写，后面的节点与任务读。
- * 铁律：节点是单例，任何"一次请求的数据"都必须放在这里，不能放节点成员变量。
- */
-@Data
-public class ReservationContext {
-
-    /** 解析后的预扣元数据（ReservationRootNode 写入）。 */
-    private Long orderId;
-    private Long userId;
-    private Long voucherId;
-    private Long reservedAt;
-
-    /** 数据库订单（OrderLookupNode 写入）。 */
-    private VoucherOrder order;
-
-    /** 最终处置结果（各处置节点写入，ReconcileEndNode 返回）。 */
-    private RepairOutcome outcome;
-}
-```
-
-> 这条"铁律"不是我总结的，是**源码注释里原话**——正因为节点是单例，任何请求级数据放进成员变量都会串号。
-
-**7.2 根节点：只做校验，然后固定下一跳**（`ReservationRootNode.java` 全文 38 行；校验在 `:20-31`，下一跳在 `:33-37`）
-
-```java
-@Service
-public class ReservationRootNode extends AbstractFlowNode<ReservationRequest, ReservationContext, RepairOutcome> {
-
-    @Resource private OrderLookupNode orderLookupNode;          // 下一个是谁：注入进来
-
-    @Override
-    protected RepairOutcome handle(ReservationRequest request, ReservationContext context) {
-        context.setOrderId(request.longField(ReservationRequest.ORDER_ID_FIELD));      // 写上下文
-        context.setUserId(request.longField(ReservationRequest.USER_ID_FIELD));
-        context.setVoucherId(request.longField(ReservationRequest.VOUCHER_ID_FIELD));
-        context.setReservedAt(request.longField(ReservationRequest.RESERVED_AT_FIELD));
-        if (context.getOrderId() == null || context.getUserId() == null
-                || context.getVoucherId() == null || context.getReservedAt() == null) {
-            throw new IllegalStateException("秒杀预扣元数据不完整 reservationKey=" + request.getReservationKey()
-                    + ", fields=" + request.getFields());                              // 拦 → 链断
-        }
-        return null;                                                                   // 中间节点不产出结果
-    }
-
-    @Override
-    public FlowNode<ReservationRequest, ReservationContext, RepairOutcome> next(
-            ReservationRequest request, ReservationContext context) {
-        return orderLookupNode;                                                        // 固定下一跳
-    }
-}
-```
-
-**7.3 岔路口：整棵树唯一的 `if`**（`OrderLookupNode.java` 全文 45 行）
-
-```java
-/** 查库节点：加载订单进上下文，并按订单状态决定下一跳。三个分支集中在这里声明，就是整棵树的"岔路口"。 */
-@Service
-public class OrderLookupNode extends AbstractFlowNode<ReservationRequest, ReservationContext, RepairOutcome> {
-
-    @Resource private VoucherOrderMapper voucherOrderMapper;
-    @Resource private RepostNode repostNode;
-    @Resource private ReleaseNode releaseNode;
-    @Resource private RepairNode repairNode;
-
-    @Override
-    protected RepairOutcome handle(ReservationRequest request, ReservationContext context) {
-        VoucherOrder order = voucherOrderMapper.selectById(context.getOrderId());      // 查
-        context.setOrder(order);                                                      // 写上下文
-        return null;
-    }
-
-    @Override
-    public FlowNode<ReservationRequest, ReservationContext, RepairOutcome> next(
-            ReservationRequest request, ReservationContext context) {
-        if (context.getOrder() == null) {
-            return repostNode;                          // 未落库 → 重投分支
-        }
-        if (Integer.valueOf(4).equals(context.getOrder().getStatus())) {
-            return releaseNode;                         // 已取消 → 释放分支
-        }
-        return repairNode;                              // 已落库（含未来新增的一切状态）→ 补标记分支
-    }
-}
-```
-
-> **这三行就是"藏在 `continue` 里的树"变成"摆到明面上的树"的全部内容**。改造前这三个判断散在任务的 `for` 循环里，每一条都对应一个 `continue`；现在它们只出现在 `next()` 里，读代码的人一眼能看全分支。
-
-**7.4 分支节点：一个节点一种处置**（`RepostNode.java` 摘录，共 106 行）
-
-```java
-@Override
-protected RepairOutcome handle(ReservationRequest request, ReservationContext context) {
-    long retryCount = currentRetryCount(request);                       // 读 Redis 里的重投次数
-    if (retryCount >= maxRetryCount) {
-        // 达到人工介入阈值：停止自动重投，账本标记终态失败
-        taskCompensationRecorder.markFailed(TaskCompensation.BIZ_TYPE_ORDER_CREATE, context.getOrderId(),
-                "自动重投超过上限 " + maxRetryCount + " 次");
-        log.warn("秒杀订单补偿超过最大重试次数，转人工处理 orderId={}, retryCount={}",
-                context.getOrderId(), retryCount);
-        context.setOutcome(RepairOutcome.FAILED_MANUAL);                // 写上下文：结果分类
-        return null;
-    }
-    if (!shouldRetry(request, context.getReservedAt())) {
-        context.setOutcome(RepairOutcome.SKIPPED);                      // 没到重投窗口 → 静默跳过
-        return null;
-    }
-    VoucherOrder retryOrder = new VoucherOrder()
-            .setId(context.getOrderId())                                // ★ 复用原订单 ID，不生成新单
-            .setUserId(context.getUserId())
-            .setVoucherId(context.getVoucherId());
-    try {
-        rocketMQTemplate.syncSend(orderTopic, JSONUtil.toJsonStr(retryOrder), 3000);
-    } catch (Exception e) {
-        throw new IllegalStateException("秒杀订单自动补偿重投失败 reservationKey=" + request.getReservationKey(), e);
-    }
-    // 重投成功后才记账：Redis（次数 +1、时间戳）+ DB 账本
-    context.setOutcome(RepairOutcome.REPOSTED);
-    return null;
-}
-
-@Override
-public FlowNode<ReservationRequest, ReservationContext, RepairOutcome> next(
-        ReservationRequest request, ReservationContext context) {
-    return reconcileEndNode;                                            // 三条分支都汇到同一个终点
-}
-```
-
-另外两个分支节点同样只干一件事：`ReleaseNode`（订单已取消 → 调共用回滚脚本幂等释放预扣，脚本返回 `null` 先抛异常，释放成功才把账本闭环为成功）、`RepairNode`（订单已落库 → `SADD` 补回一人一单名单 + 删预扣记录，再把账本闭环）。
-
-**7.5 收口节点：终点只做"把结果交出去"**（`ReconcileEndNode.java` 全文 23 行）
-
-```java
-/** 终点节点：统一收口，返回本次处置结果；next 返回 null 表示链到头。 */
-@Service
-public class ReconcileEndNode extends AbstractFlowNode<ReservationRequest, ReservationContext, RepairOutcome> {
-
-    @Override
-    protected RepairOutcome handle(ReservationRequest request, ReservationContext context) {
-        return context.getOutcome();          // 终点产出：引擎把它作为 run() 的返回值
-    }
-
-    @Override
-    public FlowNode<ReservationRequest, ReservationContext, RepairOutcome> next(
-            ReservationRequest request, ReservationContext context) {
-        return null;                          // null = 链到头
-    }
-}
-```
-
-**7.6 三条分支的失败语义（一张表看完）**
+**7.1 三条分支的失败语义（一张表看完）**
 
 | 分支 | 触发条件 | 节点做什么 | 产出 outcome | 失败时 |
 | --- | --- | --- | --- | --- |
 | 重投 | 订单查不到（未落库） | 到窗口才 `syncSend` 原订单 ID；未到窗口直接跳过；超上限转人工 | `REPOSTED` / `SKIPPED` / `FAILED_MANUAL` | `syncSend` 抛异常 → 冒泡到任务按"单条失败"统计，本轮任务失败并由 XXL-JOB 重试 |
-| 释放 | 订单存在且 `status = 4`（已取消） | 调共用回滚脚本释放预扣 | `RELEASED` | 脚本返回 `null`（资格已不在）→ 先抛异常，**不会**误记成功 |
+| 释放 | 订单存在且 `status = 4`（已取消） | 调共用回滚脚本释放预扣 | `RELEASED` | 脚本返回 `0`（已被释放过，幂等）→ 仍记 `RELEASED`；返回 `null`（Redis/脚本异常）→ 抛异常，不会误记成功 |
 | 补标记 | 订单存在且 `status ≠ 4`（已落库） | `SADD` 补回一人一单名单 + 删预扣记录 | `REPAIRED` | Redis 操作异常 → 冒泡，同上 |
 
-**节点只 `throw`、不 `catch`**：异常统一冒泡到任务循环，由它按"单条失败"计数并决定整轮是否失败——这也是"引擎不掺业务、业务不管调度"的分工。
+**节点只 `throw`、不 `catch`**：异常统一冒泡到任务循环，由它按"单条失败"计数并决定整轮是否失败——这就是"引擎不掺业务、业务不管调度"。
 
-**7.7 两个容易被忽略的设计点**
+**7.2 两个容易被忽略的设计点**
 
 **(1) 三个分支节点的 `next()` 都指向同一个终点**：`RepostNode.java:101-105`、`ReleaseNode.java:59-62`、`RepairNode.java` 的 `next()` 全部 `return reconcileEndNode`——除了 `OrderLookupNode` 那一处岔路，全树再无分支。另外注意 `return repairNode` 是**兜底分支**：将来新增订单状态（退款中、已退款…）会自动落到"补标记"，不用改这棵树的骨架。带来的实际好处是**结果只有一处产出**（`ReconcileEndNode.handle` 返回 `context.getOutcome()`），任务侧只按枚举分类计数，不用在每个节点里各自记日志。
 

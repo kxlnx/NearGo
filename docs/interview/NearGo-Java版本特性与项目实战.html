@@ -22,12 +22,12 @@ body { margin:0; font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-ser
 #toc a { color:#333; text-decoration:none; display:inline-block; padding:1px 4px; border-radius:4px; }
 #toc a:hover { background:#eef3ff; color:var(--accent); }
 #toc a.active { background:#e4edff; color:var(--accent); font-weight:600; }
-#content { margin-left:var(--sidebar-w); padding:28px 48px 120px; max-width:1150px; }
+#content { margin-left:max(var(--sidebar-w), calc((100% - 1600px + var(--sidebar-w)) / 2)); padding:28px 48px 120px; max-width:1600px; }
 main h1 { font-size:26px; border-bottom:2px solid var(--line); padding-bottom:8px; }
 main h2 { font-size:22px; border-bottom:1px solid var(--line); padding-bottom:6px; margin-top:42px; }
 main h3 { font-size:18px; margin-top:30px; }
 main h4 { font-size:16px; margin-top:24px; }
-main table { border-collapse:collapse; margin:12px 0; max-width:100%; display:block; overflow-x:auto; }
+main table { border-collapse:collapse; margin:12px 0; max-width:100%; display:table; width:100%; }
 main th, main td { border:1px solid var(--line); padding:6px 10px; font-size:14px; }
 main th { background:#f6f8fa; }
 main blockquote { margin:12px 0; padding:6px 14px; border-left:4px solid #d0d7de; background:#f8f9fb; color:#444; }
@@ -40,7 +40,7 @@ main pre code { background:none; padding:0; }
 .diagram-block details { border:1px dashed #c9d4e8; border-radius:8px; background:#fbfcff; }
 .diagram-summary { cursor:pointer; padding:8px 12px; color:var(--accent); font-weight:600; font-size:14px; user-select:none; }
 .mermaid-wrap { overflow-x:auto; padding:10px; }
-.mermaid { background:#fff; }
+.mermaid { background:#fff; text-align:center; }
 .mermaid svg { max-width:100%; height:auto; }
 .mermaid-source { position:relative; background:#f6f8fa; border:1px solid var(--line); border-radius:6px; padding:10px 12px; overflow:auto; font-size:12.5px; }
 .mermaid-source code { background:none; padding:0; }

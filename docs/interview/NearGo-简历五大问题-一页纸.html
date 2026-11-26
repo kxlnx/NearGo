@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NearGo 六大问题 · 一页纸</title>
+<style>
+:root { --sidebar-w: 340px; --line:#e3e6eb; --accent:#2f6feb; }
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin:0; font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; color:#24292f; line-height:1.75; background:#fff; }
+#sidebar { position:fixed; top:0; left:0; bottom:0; width:var(--sidebar-w); overflow:auto; border-right:1px solid var(--line); background:#fafbfc; padding:12px 10px 40px; font-size:13.5px; }
+.side-title { font-weight:700; font-size:15px; margin:6px 4px 8px; }
+#tocFilter { width:100%; padding:6px 8px; margin:0 0 8px; border:1px solid var(--line); border-radius:6px; font-size:13px; }
+.side-tools { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px; }
+.side-tools button { font-size:12px; padding:3px 8px; border:1px solid var(--line); background:#fff; border-radius:6px; cursor:pointer; }
+.side-tools button:hover { border-color:var(--accent); color:var(--accent); }
+#toc, #toc ul { list-style:none; margin:0; padding-left:14px; }
+#toc { padding-left:0; }
+#toc li { margin:2px 0; }
+#toc details > summary { cursor:pointer; }
+#toc a { color:#333; text-decoration:none; display:inline-block; padding:1px 4px; border-radius:4px; }
+#toc a:hover { background:#eef3ff; color:var(--accent); }
+#toc a.active { background:#e4edff; color:var(--accent); font-weight:600; }
+#content { margin-left:max(var(--sidebar-w), calc((100% - 1600px + var(--sidebar-w)) / 2)); padding:28px 48px 120px; max-width:1600px; }
+main h1 { font-size:26px; border-bottom:2px solid var(--line); padding-bottom:8px; }
+main h2 { font-size:22px; border-bottom:1px solid var(--line); padding-bottom:6px; margin-top:42px; }
+main h3 { font-size:18px; margin-top:30px; }
+main h4 { font-size:16px; margin-top:24px; }
+main table { border-collapse:collapse; margin:12px 0; max-width:100%; display:table; width:100%; }
+main th, main td { border:1px solid var(--line); padding:6px 10px; font-size:14px; }
+main th { background:#f6f8fa; }
+main blockquote { margin:12px 0; padding:6px 14px; border-left:4px solid #d0d7de; background:#f8f9fb; color:#444; }
+main code { background:#f3f4f6; padding:1px 5px; border-radius:4px; font-family:Consolas,"Courier New",monospace; font-size:13px; }
+main pre { position:relative; background:#f6f8fa; border:1px solid var(--line); border-radius:8px; padding:12px 14px; overflow:auto; }
+main pre code { background:none; padding:0; }
+.copy-btn { position:absolute; top:6px; right:8px; font-size:12px; padding:2px 8px; border:1px solid var(--line); background:#fff; border-radius:6px; cursor:pointer; opacity:.75; }
+.copy-btn:hover { opacity:1; border-color:var(--accent); color:var(--accent); }
+.diagram-block { margin:14px 0; }
+.diagram-block details { border:1px dashed #c9d4e8; border-radius:8px; background:#fbfcff; }
+.diagram-summary { position:relative; cursor:pointer; padding:8px 120px 8px 12px; color:var(--accent); font-weight:600; font-size:14px; user-select:none; }
+.copy-mermaid { position:absolute; right:10px; top:50%; transform:translateY(-50%); font-size:12px; padding:2px 8px; border:1px solid var(--line); background:#fff; border-radius:6px; cursor:pointer; color:#57606a; font-weight:400; }
+.copy-mermaid:hover { border-color:var(--accent); color:var(--accent); }
+.mermaid-wrap { overflow-x:auto; padding:10px; }
+.mermaid { background:#fff; text-align:center; }
+.mermaid svg { max-width:100%; height:auto; }
+.mermaid foreignObject div { line-height:1.25; }
+.mermaid-src { display:none; }
+main img { max-width:100%; }
+#content > .doc-head { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
+#topTools { display:flex; gap:6px; }
+#topTools button { font-size:12.5px; padding:4px 10px; border:1px solid var(--line); background:#fff; border-radius:6px; cursor:pointer; }
+#topTools button:hover { border-color:var(--accent); color:var(--accent); }
+#tocToggle, #mobileTocBtn, #mobileMask, #mobileBar { display:none; }
+@media (max-width: 900px) {
+  #mobileBar { display:flex; position:sticky; top:0; z-index:998; align-items:center; gap:10px; padding:8px 12px; background:rgba(255,255,255,.97); border-bottom:1px solid var(--line); }
+  #mobileBar .bar-btn { font-size:14px; color:var(--accent); border:1px solid var(--line); border-radius:999px; padding:4px 10px; background:#fff; }
+  #mobileBar .bar-title { font-size:13px; color:#57606a; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #sidebar { display:none; }
+  #mobileTocBtn { display:block; position:fixed; right:16px; bottom:20px; z-index:1002; border-radius:999px; background:var(--accent); color:#fff; font-size:14px; padding:10px 16px; box-shadow:0 6px 18px rgba(0,0,0,.25); cursor:pointer; }
+  #mobileMask { display:none; position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,.35); z-index:1000; }
+  #tocToggle:checked ~ #mobileMask { display:block; }
+  #tocToggle:checked ~ #sidebar { display:block; position:fixed; top:0; left:0; bottom:0; width:86%; max-width:360px; max-height:none; overflow:auto; background:#fff; border-right:1px solid var(--line); box-shadow:0 0 24px rgba(0,0,0,.2); z-index:1001; padding:14px 14px 40px; }
+  #content { margin-left:0; max-width:100%; padding:18px 16px 80px; }
+  main h1 { font-size:23px; }
+  main h2 { font-size:20px; }
+  main h3 { font-size:17px; }
+  main table { display:block; overflow-x:auto; max-width:100%; }
+  main code { overflow-wrap:anywhere; word-break:break-word; }
+  main pre { padding:10px 12px; }
+  main pre code { overflow-wrap:normal; word-break:normal; }
+  #topTools { display:none; }
+  body { font-size:15px; }
+}
+</style>
+<style>#expandFigs,#collapseFigs,#topTools{display:none!important}.table-wrap{overflow-x:auto;max-width:100%;margin:12px 0}.table-wrap table{margin:0}</style></head>
+<body>
+<input type="checkbox" id="tocToggle">
+<label for="tocToggle" id="mobileMask" aria-label="关闭目录"></label>
+<nav id="sidebar">
+  <div class="side-title">NearGo 六大问题 · 一页纸</div>
+  <input id="tocFilter" type="text" placeholder="过滤目录…">
+  <div class="side-tools">
+    <button id="expandToc">展开目录</button>
+    <button id="collapseToc">收起目录</button>
+    <button id="expandFigs">展开全部图</button>
+    <button id="collapseFigs">收起全部图</button>
+  </div>
+  <ul id="toc"><li><details open><summary><a class="toc-link" href="#neargo">NearGo 简历六大问题 · 一页纸</a></summary><ul><li><a class="toc-link" href="#_1">一、库存一致性与流量治理</a></li><li><a class="toc-link" href="#_2">二、异步削峰与订单状态控制</a></li><li><a class="toc-link" href="#_3">三、故障补偿与最终一致性</a></li><li><a class="toc-link" href="#_4">四、缓存可靠性治理</a></li><li><a class="toc-link" href="#_5">五、流程编排与可扩展性重构</a></li><li><a class="toc-link" href="#_6">六、动态开关与灰度切量</a></li><li><a class="toc-link" href="#_7">数字总表</a></li></ul></details></li></ul>
+</nav>
+<label for="tocToggle" id="mobileTocBtn">目录</label>
+<div id="mobileBar"><label for="tocToggle" class="bar-btn">☰ 目录</label><span class="bar-title">NearGo 六大问题 · 一页纸</span></div>
+<main id="content">
+  <div class="doc-head"><div></div><div id="topTools"><button id="topExpandFigs">展开全部图</button><button id="topCollapseFigs">收起全部图</button></div></div>
+  <h1 id="neargo">NearGo 简历六大问题 · 一页纸</h1>
+<blockquote>
+<p>每章三行：<strong>问题、做法、结果</strong>。面试前 10 分钟扫一遍。</p>
+</blockquote>
+<h2 id="_1">一、库存一致性与流量治理</h2>
+<ul>
+<li><strong>问题</strong>：先查后改会超卖；重复点击会重复下单；脚本刷接口。</li>
+<li><strong>做法</strong>：Lua 原子扣减 + 一人一单 + 预扣流水；MySQL <code>stock &gt; 0</code> 条件更新兜底；Redis ZSet 滑动窗口限流。</li>
+<li><strong>结果</strong>：QPS 342→1965，p50 517→28ms，2000 冲击拒绝率 50.4%→30.3%。</li>
+</ul>
+<h2 id="_2">二、异步削峰与订单状态控制</h2>
+<ul>
+<li><strong>问题</strong>：同步落库 RT 长、打满数据库；消息重复消费；支付/关单并发竞争。</li>
+<li><strong>做法</strong>：Lua 预扣后 <code>syncSend</code>，接口先返回；消费端责任链幂等 + 条件扣库存；延迟消息 1 分钟关单；<code>where status=1</code> 条件更新。</li>
+<li><strong>结果</strong>：1000 抢 100 → 100 单、重复 0；P95 1462ms；积压恢复 13.5s。</li>
+</ul>
+<h2 id="_3">三、故障补偿与最终一致性</h2>
+<ul>
+<li><strong>问题</strong>：预扣成功但消息没发出去、消费者挂、人工误改，实时补偿救不了。</li>
+<li><strong>做法</strong>：Lua 写 reservation 流水（7 天）；XXL-JOB 每分钟 SCAN，按订单状态重投/释放/补名单；失败抛异常让调度重试。</li>
+<li><strong>结果</strong>：悬空预扣可收敛；重投复用原订单 ID，补偿幂等；账本可追溯。</li>
+</ul>
+<h2 id="_4">四、缓存可靠性治理</h2>
+<ul>
+<li><strong>问题</strong>：热点 key 过期击穿、空值穿透、单层 Redis 压力大。</li>
+<li><strong>做法</strong>：逻辑过期 + 重建令牌；空值缓存 2 秒；Caffeine 5s + Redis 30s，<code>get(key, loader)</code> 单飞。</li>
+<li><strong>结果</strong>：L1 7949–9398 QPS；回源 11→1；3 秒停顿 →153–209ms。</li>
+</ul>
+<h2 id="_5">五、流程编排与可扩展性重构</h2>
+<ul>
+<li><strong>问题</strong>：下单逻辑全塞一个方法，加分支改主流程，难单测。</li>
+<li><strong>做法</strong>：责任链（5 节点，<code>setNext</code> 串链，装配期判环）；规则树（6 节点，<code>FlowEngine</code> 判环 + 步数上限）。</li>
+<li><strong>结果</strong>：主流程稳定，新增分支只加节点；单测 7 + 6。</li>
+</ul>
+<h2 id="_6">六、动态开关与灰度切量</h2>
+<ul>
+<li><strong>问题</strong>：急停要发版；灰度无法按用户稳定切；入口高频读 Redis。</li>
+<li><strong>做法</strong>：Redis Hash + 本地 Caffeine 5s；Redisson Topic 广播 + TTL 兜底；userId 哈希取模灰度；缺配置全量开放。</li>
+<li><strong>结果</strong>：秒级急停、毫秒级广播、灰度稳定、不用发版。</li>
+</ul>
+<h2 id="_7">数字总表</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>指标</th>
+<th style="text-align: right;">改造前</th>
+<th style="text-align: right;">改造后</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>稳态 QPS</td>
+<td style="text-align: right;">342</td>
+<td style="text-align: right;"><strong>1965</strong></td>
+</tr>
+<tr>
+<td>p50</td>
+<td style="text-align: right;">517 ms</td>
+<td style="text-align: right;"><strong>28 ms</strong></td>
+</tr>
+<tr>
+<td>2000 连接拒绝率</td>
+<td style="text-align: right;">50.4%</td>
+<td style="text-align: right;"><strong>30.3%</strong></td>
+</tr>
+<tr>
+<td>最终一致时间</td>
+<td style="text-align: right;">0 s</td>
+<td style="text-align: right;"><strong>10.4 s</strong></td>
+</tr>
+<tr>
+<td>回源次数</td>
+<td style="text-align: right;">11</td>
+<td style="text-align: right;"><strong>1</strong></td>
+</tr>
+</tbody>
+</table></div>
+</main>
+
+<script>
+(function () {
+  // ---------- 目录：过滤 / 展开 / 收起 ----------
+  var filter = document.getElementById('tocFilter');
+  filter.addEventListener('input', function () {
+    var q = filter.value.trim().toLowerCase();
+    document.querySelectorAll('#toc li').forEach(function (li) {
+      li.style.display = (!q || li.textContent.toLowerCase().indexOf(q) >= 0) ? '' : 'none';
+    });
+    if (q) document.querySelectorAll('#toc details').forEach(function (d) { d.open = true; });
+  });
+  document.getElementById('expandToc').onclick = function () {
+    document.querySelectorAll('#toc details').forEach(function (d) { d.open = true; });
+  };
+  document.getElementById('collapseToc').onclick = function () {
+    document.querySelectorAll('#toc details').forEach(function (d) { d.open = false; });
+  };
+  document.querySelectorAll('#toc a').forEach(function (a) {
+    a.addEventListener('click', function (e) { e.stopPropagation(); });
+  });
+
+  // ---------- mermaid：默认折叠，展开时才渲染 ----------
+  var mermaidReady = false;
+  function initMermaid() {
+    if (mermaidReady || typeof mermaid === 'undefined') return;
+    mermaid.initialize({ startOnLoad: false, theme: 'default', securityLevel: 'loose' });
+    mermaidReady = true;
+  }
+  function renderOne(el) {
+    if (!el || el.dataset.rendered === '1') return;
+    initMermaid();
+    if (!mermaidReady) return;
+    el.dataset.rendered = '1';
+    mermaid.run({ nodes: [el] }).catch(function (err) {
+      el.dataset.rendered = '0';
+      el.innerHTML = '<pre class="mermaid-error">渲染失败：' + ((err && err.message) || err) + '</pre>';
+    });
+  }
+  document.querySelectorAll('.diagram-block details').forEach(function (d) {
+    d.addEventListener('toggle', function () {
+      if (d.open) renderOne(d.querySelector('.mermaid'));
+    });
+  });
+  function expandFigs() { document.querySelectorAll('.diagram-block details').forEach(function (d) { d.open = true; }); }
+  function collapseFigs() { document.querySelectorAll('.diagram-block details').forEach(function (d) { d.open = false; }); }
+  document.getElementById('expandFigs').onclick = expandFigs;
+  document.getElementById('collapseFigs').onclick = collapseFigs;
+  document.getElementById('topExpandFigs').onclick = expandFigs;
+  document.getElementById('topCollapseFigs').onclick = collapseFigs;
+
+  // ---------- 每张图的“复制源码”按钮 ----------
+  document.querySelectorAll('.diagram-block').forEach(function (block) {
+    var summary = block.querySelector('.diagram-summary');
+    var srcEl = block.querySelector('.mermaid-src');
+    if (!summary || !srcEl) return;
+    var btn = document.createElement('button');
+    btn.className = 'copy-mermaid';
+    btn.textContent = '复制源码';
+    btn.onclick = function (e) {
+      e.preventDefault();
+      e.stopPropagation();   // 阻止冒泡，避免顺带展开/收起
+      navigator.clipboard.writeText(srcEl.textContent).then(function () {
+        btn.textContent = '已复制';
+        setTimeout(function () { btn.textContent = '复制源码'; }, 1200);
+      });
+    };
+    summary.appendChild(btn);
+  });
+
+  // ---------- 代码块复制按钮 ----------
+  document.querySelectorAll('main pre').forEach(function (pre) {
+    if (pre.closest('.mermaid-wrap')) return;
+    var btn = document.createElement('button');
+    btn.className = 'copy-btn';
+    btn.textContent = '复制';
+    btn.onclick = function () {
+      navigator.clipboard.writeText(pre.innerText).then(function () {
+        btn.textContent = '已复制';
+        setTimeout(function () { btn.textContent = '复制'; }, 1200);
+      });
+    };
+    pre.appendChild(btn);
+  });
+
+  // ---------- 目录当前章节高亮 ----------
+  var links = {};
+  document.querySelectorAll('#toc a.toc-link').forEach(function (a) {
+    links[a.getAttribute('href').slice(1)] = a;
+  });
+  if (window.IntersectionObserver) {
+    var obs = new IntersectionObserver(function (entries) {
+      entries.forEach(function (en) {
+        if (en.isIntersecting && links[en.target.id]) {
+          document.querySelectorAll('#toc a.active').forEach(function (x) { x.classList.remove('active'); });
+          links[en.target.id].classList.add('active');
+        }
+      });
+    }, { rootMargin: '0px 0px -85% 0px' });
+    document.querySelectorAll('main h2, main h3, main h4').forEach(function (h) { obs.observe(h); });
+  }
+})();
+</script>
+<script>
+(function () {
+  var toggle = document.getElementById('tocToggle');
+  if (!toggle) return;
+  document.querySelectorAll('#toc a').forEach(function (a) {
+    a.addEventListener('click', function () { toggle.checked = false; });
+  });
+})();
+</script>
+</body>
+</html>

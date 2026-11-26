@@ -77,12 +77,12 @@ body { margin:0; font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-ser
 #toc a { color:#333; text-decoration:none; display:inline-block; padding:1px 4px; border-radius:4px; }
 #toc a:hover { background:#eef3ff; color:var(--accent); }
 #toc a.active { background:#e4edff; color:var(--accent); font-weight:600; }
-#content { margin-left:var(--sidebar-w); padding:28px 48px 120px; max-width:1150px; }
+#content { margin-left:max(var(--sidebar-w), calc((100% - 1600px + var(--sidebar-w)) / 2)); padding:28px 48px 120px; max-width:1600px; }
 main h1 { font-size:26px; border-bottom:2px solid var(--line); padding-bottom:8px; }
 main h2 { font-size:22px; border-bottom:1px solid var(--line); padding-bottom:6px; margin-top:42px; }
 main h3 { font-size:18px; margin-top:30px; }
 main h4 { font-size:16px; margin-top:24px; }
-main table { border-collapse:collapse; margin:12px 0; max-width:100%; display:block; overflow-x:auto; }
+main table { border-collapse:collapse; margin:12px 0; max-width:100%; display:table; width:100%; }
 main th, main td { border:1px solid var(--line); padding:6px 10px; font-size:14px; }
 main th { background:#f6f8fa; }
 main blockquote { margin:12px 0; padding:6px 14px; border-left:4px solid #d0d7de; background:#f8f9fb; color:#444; }
@@ -97,17 +97,41 @@ main pre code { background:none; padding:0; }
 .copy-mermaid { position:absolute; right:10px; top:50%; transform:translateY(-50%); font-size:12px; padding:2px 8px; border:1px solid var(--line); background:#fff; border-radius:6px; cursor:pointer; color:#57606a; font-weight:400; }
 .copy-mermaid:hover { border-color:var(--accent); color:var(--accent); }
 .mermaid-wrap { overflow-x:auto; padding:10px; }
-.mermaid { background:#fff; }
+.mermaid { background:#fff; text-align:center; }
 .mermaid svg { max-width:100%; height:auto; }
+.mermaid foreignObject div { line-height:1.25; }
 .mermaid-src { display:none; }
 main img { max-width:100%; }
 #content > .doc-head { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
 #topTools { display:flex; gap:6px; }
 #topTools button { font-size:12.5px; padding:4px 10px; border:1px solid var(--line); background:#fff; border-radius:6px; cursor:pointer; }
 #topTools button:hover { border-color:var(--accent); color:var(--accent); }
+#tocToggle, #mobileTocBtn, #mobileMask, #mobileBar { display:none; }
+@media (max-width: 900px) {
+  #mobileBar { display:flex; position:sticky; top:0; z-index:998; align-items:center; gap:10px; padding:8px 12px; background:rgba(255,255,255,.97); border-bottom:1px solid var(--line); }
+  #mobileBar .bar-btn { font-size:14px; color:var(--accent); border:1px solid var(--line); border-radius:999px; padding:4px 10px; background:#fff; }
+  #mobileBar .bar-title { font-size:13px; color:#57606a; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #sidebar { display:none; }
+  #mobileTocBtn { display:block; position:fixed; right:16px; bottom:20px; z-index:1002; border-radius:999px; background:var(--accent); color:#fff; font-size:14px; padding:10px 16px; box-shadow:0 6px 18px rgba(0,0,0,.25); cursor:pointer; }
+  #mobileMask { display:none; position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,.35); z-index:1000; }
+  #tocToggle:checked ~ #mobileMask { display:block; }
+  #tocToggle:checked ~ #sidebar { display:block; position:fixed; top:0; left:0; bottom:0; width:86%; max-width:360px; max-height:none; overflow:auto; background:#fff; border-right:1px solid var(--line); box-shadow:0 0 24px rgba(0,0,0,.2); z-index:1001; padding:14px 14px 40px; }
+  #content { margin-left:0; max-width:100%; padding:18px 16px 80px; }
+  main h1 { font-size:23px; }
+  main h2 { font-size:20px; }
+  main h3 { font-size:17px; }
+  main table { display:block; overflow-x:auto; max-width:100%; }
+  main code { overflow-wrap:anywhere; word-break:break-word; }
+  main pre { padding:10px 12px; }
+  main pre code { overflow-wrap:normal; word-break:normal; }
+  #topTools { display:none; }
+  body { font-size:15px; }
+}
 </style>
 </head>
 <body>
+<input type="checkbox" id="tocToggle">
+<label for="tocToggle" id="mobileMask" aria-label="关闭目录"></label>
 <nav id="sidebar">
   <div class="side-title">{{TITLE}}</div>
   <input id="tocFilter" type="text" placeholder="过滤目录…">
@@ -119,6 +143,8 @@ main img { max-width:100%; }
   </div>
   <ul id="toc">{{TOC}}</ul>
 </nav>
+<label for="tocToggle" id="mobileTocBtn">目录</label>
+<div id="mobileBar"><label for="tocToggle" class="bar-btn">☰ 目录</label><span class="bar-title">{{TITLE}}</span></div>
 <main id="content">
   <div class="doc-head"><div></div><div id="topTools"><button id="topExpandFigs">展开全部图</button><button id="topCollapseFigs">收起全部图</button></div></div>
   {{BODY}}
@@ -226,6 +252,15 @@ main img { max-width:100%; }
   }
 })();
 </script>
+<script>
+(function () {
+  var toggle = document.getElementById('tocToggle');
+  if (!toggle) return;
+  document.querySelectorAll('#toc a').forEach(function (a) {
+    a.addEventListener('click', function () { toggle.checked = false; });
+  });
+})();
+</script>
 </body>
 </html>
 """
@@ -260,6 +295,13 @@ def main():
             .replace("{{BODY}}", body))
     with open(dst, "w", encoding="utf-8") as f:
         f.write(page)
+
+    try:
+        import prerender_mermaid
+        pre = prerender_mermaid.prerender_file(dst)
+        print("mermaid 预渲染:", pre, "张")
+    except Exception as e:
+        print("mermaid 预渲染跳过:", e)
 
     print("输出:", dst)
     print("mermaid 图数量:", count["mermaid"])
