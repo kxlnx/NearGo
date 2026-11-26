@@ -54,3 +54,6 @@ artifacts/**/*.txt
 
 ### Personal documents ###
 *.pdf
+### Python ###
+__pycache__/
+*.pyc
