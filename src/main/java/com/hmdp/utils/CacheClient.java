@@ -37,6 +37,9 @@ public class CacheClient {
     /** 有界等待轮数与间隔：没抢到令牌时最多等 3×20ms，超时就自己回源（有上限，不会雪崩） */
     private static final int REBUILD_WAIT_RETRY = 3;
     private static final long REBUILD_WAIT_INTERVAL_MS = 20L;
+    /** 互斥锁等待参数：没抢到锁时最多等 10×50ms，超时降级直查数据库 */
+    private static final int MUTEX_MAX_WAIT_ROUNDS = 10;
+    private static final long MUTEX_WAIT_INTERVAL_MS = 50L;
 
     /**
      * 释放令牌脚本：把「比对持有者 + 删除」合成一条原子命令。
@@ -220,6 +223,100 @@ public class CacheClient {
         }
         //返回过期数据（旧值），保证读请求永不阻塞
         return r;
+    }
+
+    /**
+     * 互斥锁解决缓存击穿（对照方案，当前线上店铺查询走 {@link #queryWithLogicalExpire}）：
+     * 未命中时只放一个线程回源重建，其余线程有界等待后重试。
+     *
+     * <p>与 {@link #queryWithLogicalExpire} 的取舍：这里会阻塞调用线程直到拿到新值
+     * （最长 {@code MUTEX_MAX_WAIT_ROUNDS × MUTEX_WAIT_INTERVAL_MS} 毫秒），
+     * 换来的是「绝不返回旧值」；等待超时降级直查数据库且不回填缓存，
+     * 避免持锁线程崩溃时把等待线程的写操作放大成缓存写风暴。
+     *
+     * <p>锁是带 UUID 持有者标识的 SETNX + TTL：持有者崩溃时锁会过期，
+     * 释放走 Lua「比对 + 删除」，不会误删别人的锁。
+     *
+     * @param keyPrefix 缓存 key 前缀
+     * @param id        业务 id
+     * @param type      返回类型
+     * @param dbFallback 回源数据库的方法
+     * @param time      缓存物理过期时间
+     * @param unit      时间单位
+     * @return 缓存或数据库中的数据；不存在返回 null
+     */
+    public <R, ID> R queryWithMutex(String keyPrefix
+            , ID id
+            , Class<R> type
+            , Function<ID, R> dbFallback
+            , Long time
+            , TimeUnit unit) {
+        String key = keyPrefix + id;
+        String lockKey = REBUILD_LOCK_PREFIX + key;
+
+        // 第一次读缓存（Redis 故障时直接降级回源，不进入等待循环）
+        String json;
+        try {
+            json = stringRedisTemplate.opsForValue().get(key);
+        } catch (Exception e) {
+            log.warn("[缓存降级] Redis 读取失败，直接回源数据库, key={}", key, e);
+            return dbFallback.apply(id);
+        }
+        if (json != null && !json.isEmpty()) {
+            return parse(json, type);
+        }
+        if (json != null) {
+            // 空值缓存命中：数据库确认过该 ID 不存在
+            return null;
+        }
+
+        for (int attempt = 0; attempt <= MUTEX_MAX_WAIT_ROUNDS; attempt++) {
+            String token = tryLock(lockKey);
+            if (token != null) {
+                try {
+                    // 双重检查：等锁期间缓存可能已被别的线程重建
+                    String cached = safeGet(key);
+                    if (cached != null) {
+                        return cached.isEmpty() ? null : parse(cached, type);
+                    }
+                    R dbResult = dbFallback.apply(id);
+                    if (dbResult == null) {
+                        // 空值缓存（短 TTL）防止同一个不存在的 ID 反复穿透
+                        setQuietly(key, "", CACHE_NULL_TTL, TimeUnit.SECONDS);
+                        return null;
+                    }
+                    setQuietly(key, dbResult, time, unit);
+                    return dbResult;
+                } finally {
+                    unLock(lockKey, token);
+                }
+            }
+
+            if (attempt == MUTEX_MAX_WAIT_ROUNDS) {
+                break;
+            }
+            // 没抢到锁：等一个窗口再去读缓存，持有者通常在这个窗口内完成重建
+            sleepQuietly(MUTEX_WAIT_INTERVAL_MS);
+            String cached = safeGet(key);
+            if (cached != null) {
+                return cached.isEmpty() ? null : parse(cached, type);
+            }
+        }
+
+        // 有界等待超时（持锁线程崩溃或回源过慢）：降级直查数据库，保证请求不被无限拖住
+        log.warn("[缓存] 等待重建锁超时，降级直查数据库, key={}", key);
+        return dbFallback.apply(id);
+    }
+
+    /**
+     * 回填缓存失败不影响本次返回：缓存是加速层，不是数据源。
+     */
+    private void setQuietly(String key, Object value, Long time, TimeUnit unit) {
+        try {
+            this.set(key, value, time, unit);
+        } catch (Exception e) {
+            log.warn("[缓存] 回填缓存失败（不影响本次返回）, key={}", key, e);
+        }
     }
 
     /**
