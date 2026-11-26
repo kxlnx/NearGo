@@ -1,0 +1,1066 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>压测到底怎么做的</title>
+<style>
+:root { --sidebar-w: 340px; --line:#e3e6eb; --accent:#2f6feb; }
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin:0; font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; color:#24292f; line-height:1.75; background:#fff; }
+#sidebar { position:fixed; top:0; left:0; bottom:0; width:var(--sidebar-w); overflow:auto; border-right:1px solid var(--line); background:#fafbfc; padding:12px 10px 40px; font-size:13.5px; }
+.side-title { font-weight:700; font-size:15px; margin:6px 4px 8px; }
+#tocFilter { width:100%; padding:6px 8px; margin:0 0 8px; border:1px solid var(--line); border-radius:6px; font-size:13px; }
+.side-tools { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px; }
+.side-tools button { font-size:12px; padding:3px 8px; border:1px solid var(--line); background:#fff; border-radius:6px; cursor:pointer; }
+.side-tools button:hover { border-color:var(--accent); color:var(--accent); }
+#toc, #toc ul { list-style:none; margin:0; padding-left:14px; }
+#toc { padding-left:0; }
+#toc li { margin:2px 0; }
+#toc details > summary { cursor:pointer; }
+#toc a { color:#333; text-decoration:none; display:inline-block; padding:1px 4px; border-radius:4px; }
+#toc a:hover { background:#eef3ff; color:var(--accent); }
+#toc a.active { background:#e4edff; color:var(--accent); font-weight:600; }
+#content { margin-left:max(var(--sidebar-w), calc((100% - 1600px + var(--sidebar-w)) / 2)); padding:28px 48px 120px; max-width:1600px; }
+main h1 { font-size:26px; border-bottom:2px solid var(--line); padding-bottom:8px; }
+main h2 { font-size:22px; border-bottom:1px solid var(--line); padding-bottom:6px; margin-top:42px; }
+main h3 { font-size:18px; margin-top:30px; }
+main h4 { font-size:16px; margin-top:24px; }
+main table { border-collapse:collapse; margin:12px 0; max-width:100%; display:table; width:100%; }
+main th, main td { border:1px solid var(--line); padding:6px 10px; font-size:14px; }
+main th { background:#f6f8fa; }
+main blockquote { margin:12px 0; padding:6px 14px; border-left:4px solid #d0d7de; background:#f8f9fb; color:#444; }
+main code { background:#f3f4f6; padding:1px 5px; border-radius:4px; font-family:Consolas,"Courier New",monospace; font-size:13px; }
+main pre { position:relative; background:#f6f8fa; border:1px solid var(--line); border-radius:8px; padding:12px 14px; overflow:auto; }
+main pre code { background:none; padding:0; }
+.copy-btn { position:absolute; top:6px; right:8px; font-size:12px; padding:2px 8px; border:1px solid var(--line); background:#fff; border-radius:6px; cursor:pointer; opacity:.75; }
+.copy-btn:hover { opacity:1; border-color:var(--accent); color:var(--accent); }
+.diagram-block { margin:14px 0; }
+.diagram-block details { border:1px dashed #c9d4e8; border-radius:8px; background:#fbfcff; }
+.diagram-summary { position:relative; cursor:pointer; padding:8px 120px 8px 12px; color:var(--accent); font-weight:600; font-size:14px; user-select:none; }
+.copy-mermaid { position:absolute; right:10px; top:50%; transform:translateY(-50%); font-size:12px; padding:2px 8px; border:1px solid var(--line); background:#fff; border-radius:6px; cursor:pointer; color:#57606a; font-weight:400; }
+.copy-mermaid:hover { border-color:var(--accent); color:var(--accent); }
+.mermaid-wrap { overflow-x:auto; padding:10px; }
+.mermaid { background:#fff; text-align:center; }
+.mermaid svg { max-width:100%; height:auto; }
+.mermaid foreignObject div { line-height:1.25; }
+.mermaid-src { display:none; }
+main img { max-width:100%; }
+#content > .doc-head { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
+#topTools { display:flex; gap:6px; }
+#topTools button { font-size:12.5px; padding:4px 10px; border:1px solid var(--line); background:#fff; border-radius:6px; cursor:pointer; }
+#topTools button:hover { border-color:var(--accent); color:var(--accent); }
+#tocToggle, #mobileTocBtn, #mobileMask, #mobileBar { display:none; }
+@media (max-width: 900px) {
+  #mobileBar { display:flex; position:sticky; top:0; z-index:998; align-items:center; gap:10px; padding:8px 12px; background:rgba(255,255,255,.97); border-bottom:1px solid var(--line); }
+  #mobileBar .bar-btn { font-size:14px; color:var(--accent); border:1px solid var(--line); border-radius:999px; padding:4px 10px; background:#fff; }
+  #mobileBar .bar-title { font-size:13px; color:#57606a; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #sidebar { display:none; }
+  #mobileTocBtn { display:block; position:fixed; right:16px; bottom:20px; z-index:1002; border-radius:999px; background:var(--accent); color:#fff; font-size:14px; padding:10px 16px; box-shadow:0 6px 18px rgba(0,0,0,.25); cursor:pointer; }
+  #mobileMask { display:none; position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,.35); z-index:1000; }
+  #tocToggle:checked ~ #mobileMask { display:block; }
+  #tocToggle:checked ~ #sidebar { display:block; position:fixed; top:0; left:0; bottom:0; width:86%; max-width:360px; max-height:none; overflow:auto; background:#fff; border-right:1px solid var(--line); box-shadow:0 0 24px rgba(0,0,0,.2); z-index:1001; padding:14px 14px 40px; }
+  #content { margin-left:0; max-width:100%; padding:18px 16px 80px; }
+  main h1 { font-size:23px; }
+  main h2 { font-size:20px; }
+  main h3 { font-size:17px; }
+  main table { display:block; overflow-x:auto; max-width:100%; }
+  main code { overflow-wrap:anywhere; word-break:break-word; }
+  main pre { padding:10px 12px; }
+  main pre code { overflow-wrap:normal; word-break:normal; }
+  #topTools { display:none; }
+  body { font-size:15px; }
+}
+</style>
+<style>#expandFigs,#collapseFigs,#topTools{display:none!important}</style></head>
+<body>
+<input type="checkbox" id="tocToggle">
+<label for="tocToggle" id="mobileMask" aria-label="关闭目录"></label>
+<nav id="sidebar">
+  <div class="side-title">压测到底怎么做的</div>
+  <input id="tocFilter" type="text" placeholder="过滤目录…">
+  <div class="side-tools">
+    <button id="expandToc">展开目录</button>
+    <button id="collapseToc">收起目录</button>
+    <button id="expandFigs">展开全部图</button>
+    <button id="collapseFigs">收起全部图</button>
+  </div>
+  <ul id="toc"><li><details open><summary><a class="toc-link" href="#_1">我的压测到底是怎么做的（大白话版）</a></summary><ul><li><a class="toc-link" href="#0">0. 一句话版本</a></li><li><a class="toc-link" href="#1">1. 先分清三件事，不然越看越乱</a></li><li><a class="toc-link" href="#2">2. 压测目标</a></li><li><a class="toc-link" href="#3">3. 两套应用怎么同时跑</a></li><li><details open><summary><a class="toc-link" href="#4">4. 数据准备（最不标准的一步）</a></summary><ul><li><details open><summary><a class="toc-link" href="#41">4.1 券</a></summary><ul><li><a class="toc-link" href="#411-100-200000">4.1.1 “库存 100”和“库存 200000”到底是什么意思</a></li></ul></details></li><li><a class="toc-link" href="#42-token">4.2 用户 token（关键）</a></li><li><a class="toc-link" href="#43">4.3 清场</a></li><li><a class="toc-link" href="#431">4.3.1 同一张券能不能复用？</a></li></ul></details></li><li><details open><summary><a class="toc-link" href="#5-jmeter">5. JMeter 脚本怎么配（最小跑通版）</a></summary><ul><li><a class="toc-link" href="#51-tokenscsv">5.1 准备 tokens.csv</a></li><li><a class="toc-link" href="#52-jmeter-7">5.2 在 JMeter 里建这 7 个</a></li><li><a class="toc-link" href="#53">5.3 逐个填</a></li><li><a class="toc-link" href="#54">5.4 保存</a></li><li><a class="toc-link" href="#55">5.5 跑通后再改</a></li></ul></details></li><li><details open><summary><a class="toc-link" href="#6">6. 怎么跑</a></summary><ul><li><a class="toc-link" href="#61">6.1 命令</a></li><li><a class="toc-link" href="#62">6.2 每轮固定顺序</a></li><li><a class="toc-link" href="#63">6.3 预热</a></li><li><a class="toc-link" href="#64">6.4 跑完立刻取数</a></li><li><a class="toc-link" href="#65-1">6.5 为什么 1 分钟后再取一次</a></li></ul></details></li><li><details open><summary><a class="toc-link" href="#7">7. 结果怎么算</a></summary><ul><li><a class="toc-link" href="#71">7.1 按业务结果分类</a></li><li><details open><summary><a class="toc-link" href="#72">7.2 结果（改造前 → 改造后）</a></summary><ul><li><a class="toc-link" href="#p50p95">什么是 P50、P95？</a></li><li><a class="toc-link" href="#504-303">🚀 为什么改造后，被拒率从 50.4% 降到了 30.3%？</a></li></ul></details></li></ul></details></li><li><details open><summary><a class="toc-link" href="#8-jmeter">8. 读路径压测（不是 JMeter）</a></summary><ul><li><a class="toc-link" href="#81-jmeter">8.1 为什么不用 JMeter</a></li><li><a class="toc-link" href="#82">8.2 压了哪三个接口</a></li><li><a class="toc-link" href="#83">8.3 四种场景</a></li><li><details open><summary><a class="toc-link" href="#84">8.4 回源次数怎么数</a></summary><ul><li><a class="toc-link" href="#_2">简答</a></li><li><a class="toc-link" href="#_3">为什么这个指标重要</a></li><li><a class="toc-link" href="#_4">文档里的几个数</a></li><li><a class="toc-link" href="#_5">怎么数出来的</a></li></ul></details></li><li><a class="toc-link" href="#85">8.5 交叉验证</a></li></ul></details></li><li><a class="toc-link" href="#9">9. 完整时间线（照着做）</a></li><li><details open><summary><a class="toc-link" href="#10-6">10. 这份压测的 6 个亮点</a></summary><ul><li><a class="toc-link" href="#101">10.1 口径先行：三组场景各回答一个问题</a></li><li><a class="toc-link" href="#102-lua">10.2 数据不是随便造的：Lua 批量伪造登录态</a></li><li><a class="toc-link" href="#103-http-200-jsr223">10.3 HTTP 200 不代表业务成功：JSR223 分类</a></li><li><a class="toc-link" href="#104-qps">10.4 不只看 QPS：正确性对账</a></li><li><a class="toc-link" href="#105-1">10.5 想到了 1 分钟后库存会变</a></li><li><a class="toc-link" href="#106">10.6 清场写到“不清会怎样”</a></li><li><a class="toc-link" href="#107-6">10.7 这 6 个亮点怎么用</a></li></ul></details></li><li><a class="toc-link" href="#_6">附：原始文档</a></li></ul></details></li></ul>
+</nav>
+<label for="tocToggle" id="mobileTocBtn">目录</label>
+<div id="mobileBar"><label for="tocToggle" class="bar-btn">☰ 目录</label><span class="bar-title">压测到底怎么做的</span></div>
+<main id="content">
+  <div class="doc-head"><div></div><div id="topTools"><button id="topExpandFigs">展开全部图</button><button id="topCollapseFigs">收起全部图</button></div></div>
+  <h1 id="_1">我的压测到底是怎么做的（大白话版）</h1>
+<blockquote>
+<p>写这份文档的原因：JMeter 的标准流程（GUI 画脚本 → CLI 跑 → 看报告）谁都查得到，但<strong>我这个项目到底压了什么、数据从哪来、结果怎么算</strong>，原报告写得太像“结论”，不像“过程”。这份只讲过程，按顺序照着做就能复现。</p>
+</blockquote>
+<h2 id="0">0. 一句话版本</h2>
+<p>我用 JMeter 命令行做的，同一台机器上跑了改造前 8082 和改造后 8081 两套应用。</p>
+<p>压测用户不是真登录出来的。这个项目的登录态就是 Redis 里的一个 Hash，key 是 <code>login:token:</code> 加 token，里面有用户 id；拦截器拿 <code>authorization</code> 头拼上 key 去查，查到就认为已登录。所以我写了一段 Lua，循环 2 万次，往 Redis 里 <code>HSET login:token:bench1</code> 到 <code>bench20000</code>，<code>id</code> 从 90 万开始，再 <code>EXPIRE</code> 一天；用 <code>redis-cli --eval</code> 执行，一次网络往返，2 万个账号一两秒就造完了。然后导出 CSV，一行一个 token，JMeter 里 CSV 读取、Header 里 <code>authorization</code> 等于 token。这样 2 万个不同用户、零次真实登录；真登录要短信验证码，2 万次大概一小时。</p>
+<p>脚本里做了三组场景：2000 连接瞬时冲击看接入层，200 线程 × 10 看真实延迟，200 线程 × 25、库存 20 万看吞吐和最终一致。因为秒杀失败也返回 HTTP 200，我在 JSR223 里给每个请求打 SUCCESS、OUT_OF_STOCK 这些标签，按业务结果分别算分位。每轮跑完立刻查订单数、重复用户、库存和 Redis 集合，1 分钟后再查一次看关单回补。</p>
+<p>结果是 QPS 从 342 到 1965，p50 从 517 降到 28 毫秒，2000 冲击的拒绝率从 50.4% 降到 30.3%，代价是最终一致 10.4 秒。读路径因为 QPS 太高，JMeter 自己会成瓶颈，我另写了个虚拟线程压测器，JMeter 只做交叉验证。结论只做同机相对比较，不外推生产容量。</p>
+<h2 id="1">1. 先分清三件事，不然越看越乱</h2>
+<table>
+<thead>
+<tr>
+<th>层</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>标准 JMeter 流程</td>
+<td>GUI 画脚本 → CLI 跑 → 看 HTML 报告。通用做法，但不够用</td>
+</tr>
+<tr>
+<td><strong>我实际做的</strong></td>
+<td>JMeter CLI + 特殊数据准备 + 三组场景 + 业务结果分类 + 库/Redis 对账</td>
+</tr>
+<tr>
+<td>我没做的</td>
+<td>分布式压测、独立施压机、长时间稳定性、故障注入</td>
+</tr>
+</tbody>
+</table>
+<p>下面只讲第二层。</p>
+<h2 id="2">2. 压测目标</h2>
+<p>只证明两件事：</p>
+<ol>
+<li><strong>性能</strong>：改造后 QPS 更高、延迟更低；</li>
+<li><strong>正确性</strong>：不超卖、不重复下单、库存归零、Redis 集合一致。</li>
+</ol>
+<p><strong>不是</strong>证明“生产集群能扛多少”，因为只有一台机器。</p>
+<h2 id="3">3. 两套应用怎么同时跑</h2>
+<pre><code class="language-bash"># 改造前：从自己的 Git 历史拉出来，JDK 8 编译，跑 8082
+git worktree add --detach ../neargo-baseline 97cd6ab
+mvn -DskipTests package -f ../neargo-baseline/pom.xml
+java -jar ../neargo-baseline/target/hmdp-1.0-SNAPSHOT.jar --server.port=8082
+
+# 改造后：当前代码，跑 8081
+java -jar target/neargo-1.0-SNAPSHOT.jar --server.port=8081
+</code></pre>
+<p>老代码在 JDK 17 上跑不起来，所以只打了 <strong>2 个和业务无关的补丁</strong>：</p>
+<ul>
+<li><code>SimpleRedisLock</code> 删掉一行 IDE 误导入的 <code>com.sun.xml.internal.ws...</code>；</li>
+<li><code>RedissonConfig</code> 加空密码判断（本地 Redis 没密码）。</li>
+</ul>
+<p><strong>秒杀业务代码一行没改。</strong></p>
+<p>启动后把 XXL-JOB 的注册关掉，避免定时任务插进来：</p>
+<pre><code class="language-bash">java -jar ... --xxl.job.admin.addresses=
+</code></pre>
+<h2 id="4">4. 数据准备（最不标准的一步）</h2>
+<h3 id="41">4.1 券</h3>
+<p>调项目自己的接口建券，<strong>每组场景两张独立券</strong>（改造前 / 改造后各一张），避免相互污染：</p>
+<pre><code class="language-json">POST /voucher/seckill
+{ &quot;shopId&quot;: 1, &quot;title&quot;: &quot;G1-before&quot;, &quot;type&quot;: 1, &quot;stock&quot;: 100,
+  &quot;beginTime&quot;: &quot;&lt;now-10min&gt;&quot;, &quot;endTime&quot;: &quot;&lt;now+24h&gt;&quot; }
+</code></pre>
+<ul>
+<li>抢购场景：库存 100；</li>
+<li>容量场景：库存 200000。</li>
+</ul>
+<h4 id="411-100-200000">4.1.1 “库存 100”和“库存 200000”到底是什么意思</h4>
+<p><strong>库存是券的数量，不是用户数。</strong></p>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th style="text-align: right;">券库存</th>
+<th style="text-align: right;">发请求的用户数</th>
+<th style="text-align: right;">预期成功</th>
+<th style="text-align: right;">预期拒绝</th>
+<th>测什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>抢购</td>
+<td style="text-align: right;">100</td>
+<td style="text-align: right;">2000</td>
+<td style="text-align: right;">100</td>
+<td style="text-align: right;">1900</td>
+<td>抢的路径、防超卖、拒绝快不快</td>
+</tr>
+<tr>
+<td>容量</td>
+<td style="text-align: right;">200000</td>
+<td style="text-align: right;">5000</td>
+<td style="text-align: right;">5000</td>
+<td style="text-align: right;">0</td>
+<td>吞吐上限、落库延迟、最终一致</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>抢购场景</strong>：券只有 100 张，2000 个人同时抢 → 前 100 个成功，后 1900 个收到“库存不足”。这是<strong>故意的</strong>，用来验证 Lua 原子扣减、一人一单、订单数正好 100（不超卖）。</li>
+<li><strong>容量场景</strong>：券有 20 万张，请求只有 5000 个 → 人人有份，没人被库存拒绝，每个请求都能走完“下单 → MQ → 消费落库”。这样才能测出真正的 QPS、落库延迟和最终一致时间。</li>
+</ul>
+<p>一句话：<strong>抢购场景测“抢”，容量场景测“跑完全程”。</strong></p>
+<h3 id="42-token">4.2 用户 token（关键）</h3>
+<p>秒杀接口在登录拦截器后面，必须带 <code>authorization</code>；而“一人一单 + 每用户 5/s 限流”意味着<strong>每个请求必须是不同用户</strong>。</p>
+<p>真实登录 2 万次要 1 小时，所以<strong>直接往 Redis 写 token 哈希</strong>（秒杀只读里面的 <code>id</code>）：</p>
+<pre><code class="language-lua">-- fabricate_tokens2.lua  用法: redis-cli --eval fabricate_tokens2.lua , 20000 86400
+for i = 1, n do
+  redis.call('hset', 'login:token:bench'..i, 'id', tostring(900000+i),
+             'nickName', 'bench'..i, 'icon', '')
+  redis.call('expire', 'login:token:bench'..i, ttl)
+end
+</code></pre>
+<p>校验：</p>
+<pre><code class="language-bash">redis-cli hgetall login:token:bench1   # 要有 id 字段
+redis-cli ttl     login:token:bench1   # 86400
+</code></pre>
+<p>再生成 JMeter 读的 CSV（<code>序号,手机号,token</code>）。<strong>改造前和改造后复用同一批 token</strong>，控制变量。</p>
+<blockquote>
+<p><strong>2 万 token ≠ 2 万并发。</strong> 2 万是账号池总量；单轮最多用 5000 个（容量场景），抢购场景只用 2000 个。并发是线程数（200 或 2000），不是用户数。池子留大是为了多轮复用——同一个 token 在同一张券上只能用一次，重复用会命中“一人一单”。</p>
+</blockquote>
+<h3 id="43">4.3 清场</h3>
+<p>每一轮跑之前，把上一轮的 Redis 残留删掉，让系统回到“没人抢过、库存满”的状态：</p>
+<pre><code class="language-sql">delete from tb_voucher_order where voucher_id = ?;
+update tb_seckill_voucher set stock = ? where voucher_id = ?;
+</code></pre>
+<pre><code class="language-bash"># 库存计数 + 已抢用户集合
+redis-cli del seckill:stock:&lt;id&gt; seckill:order:&lt;id&gt;
+
+# 预扣流水：每个用户一个 key，用 SCAN 批量删，不要用 KEYS
+redis-cli --scan --pattern &quot;seckill:reservation:&lt;id&gt;:*&quot; | xargs -r redis-cli del
+</code></pre>
+<p>三个 key 各自的作用，以及不清会怎样：</p>
+<table>
+<thead>
+<tr>
+<th>key</th>
+<th>作用</th>
+<th>不清的后果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>seckill:stock:{id}</code></td>
+<td>Redis 库存计数，Lua 扣减</td>
+<td>剩 0 → 下一轮全部“库存不足”；剩一半 → 成功数对不上</td>
+</tr>
+<tr>
+<td><code>seckill:order:{id}</code></td>
+<td>已抢用户集合，Lua 判一人一单</td>
+<td>上一轮用户再抢会命中“不能重复下单”，token 白费</td>
+</tr>
+<tr>
+<td><code>seckill:reservation:{id}:{userId}</code></td>
+<td>预扣流水，对账任务用</td>
+<td>对账会把旧流水当成“预扣未落库”，重投 MQ / 释放库存，污染下一轮</td>
+</tr>
+</tbody>
+</table>
+<p><strong>关键坑：<code>DEL seckill:stock</code> 之后，Lua 会返回 3（“秒杀库存未初始化”），不会自动从 MySQL 读。</strong></p>
+<p>所以清完库存 key 后，必须把库存补回来。这一步和“用新券还是复用旧券”直接相关，见下一节。</p>
+<p>只 <code>DEL</code> 不补，整轮请求都会是“秒杀库存未初始化”，JMeter 里看起来像 100% 业务失败。</p>
+<p><strong>为什么用 <code>SCAN</code> 不用 <code>KEYS</code></strong>：<code>KEYS</code> 会阻塞 Redis 单线程，数据量大时把压测自己拖慢；<code>SCAN</code> 是游标分批遍历。</p>
+<blockquote>
+<p>Windows PowerShell 里没有 <code>xargs</code>，等价写法：
+<code>redis-cli --scan --pattern "seckill:reservation:&lt;id&gt;:*" | ForEach-Object { redis-cli del $_ }</code></p>
+</blockquote>
+<h3 id="431">4.3.1 同一张券能不能复用？</h3>
+<p><strong>能。</strong> 不是“每张券只能跑一次”，而是“<strong>不复位就只能跑一次；复位做对了，同一张券可以反复用</strong>”。</p>
+<p>复用 = MySQL 和 Redis 两边都复位：</p>
+<pre><code class="language-sql">delete from tb_voucher_order where voucher_id = ?;
+update tb_seckill_voucher set stock = ? where voucher_id = ?;
+</code></pre>
+<pre><code class="language-bash"># 1. 删 Redis 状态
+redis-cli del seckill:stock:&lt;id&gt; seckill:order:&lt;id&gt;
+redis-cli --scan --pattern &quot;seckill:reservation:&lt;id&gt;:*&quot; | xargs -r redis-cli del
+
+# 2. 关键：把库存补回去（值必须和 DB 一致）
+redis-cli set seckill:stock:&lt;id&gt; &lt;stock&gt;
+</code></pre>
+<p>校验两边一致：</p>
+<pre><code class="language-bash">redis-cli get seckill:stock:&lt;id&gt;
+# 必须等于：select stock from tb_seckill_voucher where id = ?
+</code></pre>
+<p>两种做法对比：</p>
+<table>
+<thead>
+<tr>
+<th>做法</th>
+<th>要做什么</th>
+<th>风险</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>复用同一张券</strong></td>
+<td>清 DB + 清 Redis + 手动 <code>SET</code> 回库存</td>
+<td>忘 <code>SET</code> → 全员“库存未初始化”；<code>SET</code> 错 → 成功数对不上</td>
+</tr>
+<tr>
+<td><strong>新建一张券</strong></td>
+<td>调一次 <code>POST /voucher/seckill</code>，代码自动写 DB + Redis</td>
+<td>不会漏 <code>SET</code>；旧券的预扣流水仍要清</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p>新建券只是把“补库存”交给 <code>addSeckillVoucher</code> 自动做，<strong>不是复用不被允许</strong>。</p>
+</blockquote>
+<p><strong>不管复用还是新建，<code>seckill:reservation:*</code> 都必须清。</strong> 对账任务扫的是所有 <code>seckill:reservation:*</code>，不是只扫当前券；旧流水会让对账误以为“预扣未落库”，重投 MQ / 回补库存，把下一轮数据搅乱。</p>
+<h2 id="5-jmeter">5. JMeter 脚本怎么配（最小跑通版）</h2>
+<blockquote>
+<p>只建 7 个元件，先把一条请求跑通。同步定时器、三组场景、高级超时、HTML 报告，这些都不是必须的，跑通后再加。</p>
+</blockquote>
+<h3 id="51-tokenscsv">5.1 准备 tokens.csv</h3>
+<ul>
+<li>每行一个 token，只写 token 本身（<code>bench1</code>、<code>bench2</code>…），不要表头；</li>
+<li>UTF-8 编码；</li>
+<li>先写 10 行做冒烟；正式跑时，行数 = 这一轮的请求数（2000 或 5000）。</li>
+</ul>
+<h3 id="52-jmeter-7">5.2 在 JMeter 里建这 7 个</h3>
+<pre><code class="language-text">Test Plan
+├─ HTTP 请求默认值
+├─ 线程组
+│   ├─ CSV 数据文件设置
+│   ├─ HTTP 信息头管理器
+│   └─ HTTP 请求
+│       └─ JSR223 后置处理器
+</code></pre>
+<h3 id="53">5.3 逐个填</h3>
+<p><strong>① Test Plan</strong></p>
+<p>不用填。</p>
+<p><strong>② HTTP 请求默认值</strong></p>
+<p>右键 <code>Test Plan</code> → 添加 → 配置元件 → HTTP 请求默认值：</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>值</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>协议</td>
+<td><code>http</code></td>
+</tr>
+<tr>
+<td>服务器名称或 IP</td>
+<td><code>localhost</code></td>
+</tr>
+<tr>
+<td>端口号</td>
+<td><code>8081</code>（改造后）</td>
+</tr>
+<tr>
+<td>编码</td>
+<td><code>UTF-8</code></td>
+</tr>
+</tbody>
+</table>
+<p><strong>③ 线程组</strong></p>
+<p>右键 <code>Test Plan</code> → 添加 → 线程（用户）→ 线程组：</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>值</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>线程数</td>
+<td><code>10</code></td>
+</tr>
+<tr>
+<td>Ramp-up</td>
+<td><code>1</code></td>
+</tr>
+<tr>
+<td>循环次数</td>
+<td><code>1</code></td>
+</tr>
+</tbody>
+</table>
+<p>先 10 个线程跑通，别一上来 2000。</p>
+<p><strong>④ CSV 数据文件设置</strong></p>
+<p>右键 <code>线程组</code> → 添加 → 配置元件 → CSV 数据文件设置：</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>值</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>文件名</td>
+<td><code>tokens.csv</code> 的绝对路径</td>
+</tr>
+<tr>
+<td>文件编码</td>
+<td><code>UTF-8</code></td>
+</tr>
+<tr>
+<td>变量名称</td>
+<td><code>token</code></td>
+</tr>
+<tr>
+<td>遇到文件结束再循环</td>
+<td><code>False</code></td>
+</tr>
+<tr>
+<td>遇到文件结束停止线程</td>
+<td><code>True</code></td>
+</tr>
+</tbody>
+</table>
+<p><strong>⑤ HTTP 信息头管理器</strong></p>
+<p>右键 <code>线程组</code> → 添加 → 配置元件 → HTTP 信息头管理器：</p>
+<table>
+<thead>
+<tr>
+<th>名称</th>
+<th>值</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>authorization</code></td>
+<td><code>${token}</code></td>
+</tr>
+</tbody>
+</table>
+<p><strong>⑥ HTTP 请求</strong></p>
+<p>右键 <code>线程组</code> → 添加 → 取样器 → HTTP 请求：
+<strong>真正模拟用户去“点”抢券按钮的那个动作</strong></p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>值</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>方法</td>
+<td><code>POST</code></td>
+</tr>
+<tr>
+<td>路径</td>
+<td><code>/voucher-order/seckill/你的券id</code></td>
+</tr>
+<tr>
+<td>消息体数据</td>
+<td>留空</td>
+</tr>
+</tbody>
+</table>
+<p>券 id 直接写路径里，换券时改这一处。</p>
+<p><strong>⑦ JSR223 后置处理器</strong></p>
+<p>右键 <code>HTTP 请求</code> → 添加 → 后置处理器 → JSR223 PostProcessor，语言选 <code>Groovy</code>，粘贴：</p>
+<pre><code class="language-groovy">def body = prev.getResponseDataAsString(); def code = prev.getResponseCode(); def o;
+if (!&quot;200&quot;.equals(code)) { o = &quot;HTTP&quot; + code; }
+else if (body.contains('&quot;success&quot;:true')) { o = &quot;SUCCESS&quot;; }
+else if (body.contains('库存不足')) { o = &quot;OUT_OF_STOCK&quot;; }
+else if (body.contains('不能重复下单')) { o = &quot;DUPLICATE&quot;; }
+else if (body.contains('操作过于频繁')) { o = &quot;RATE_LIMITED&quot;; }
+else if (body.contains('请先登录')) { o = &quot;NOT_LOGIN&quot;; }
+else { o = &quot;OTHER&quot;; }
+vars.put(&quot;outcome&quot;, o);
+</code></pre>
+<blockquote>
+<p>秒杀失败也返回 HTTP 200，所以要给每个请求打标签；不然错误率是假的。</p>
+</blockquote>
+<p><strong>HTTP 状态码（200/404/500）代表的是“通信有没有成功”，而不是“业务有没有成功”。</strong></p>
+<h3 id="54">5.4 保存</h3>
+<p><code>Ctrl + S</code>，存成 <code>g1-burst.jmx</code>。这个文件就是“测试计划”，命令行用 <code>-t g1-burst.jmx</code> 加载它。</p>
+<blockquote>
+<p>保存之后怎么跑、跑完怎么取数，见第 6 章：<strong>6.1 命令、6.2 每轮顺序、6.4 取数</strong>。</p>
+</blockquote>
+<h3 id="55">5.5 跑通后再改</h3>
+<ul>
+<li>线程 10 → 200 或 2000，循环 1 → 10 或 25；</li>
+<li>CSV 行数跟着加到 2000 / 5000；</li>
+<li>券库存 100 → 200000（容量场景）；</li>
+<li>端口 8081 → 8082（改造前）；</li>
+<li>想测“2000 人同时到达”，再加一个同步定时器：数量填线程数，超时填 30000；</li>
+<li>2000 线程只在命令行跑，别在 GUI 点启动。</li>
+</ul>
+<h2 id="6">6. 怎么跑</h2>
+<h3 id="61">6.1 命令</h3>
+<p>开头的这句命令是在给 JMeter 设置 2GB 的初始及最大堆内存和 256MB 的元空间，目的是防止 JMeter 在模拟 2000 个高并发请求时自身发生内存溢出（OOM）或卡顿，从而避免压测工具自身成为性能瓶颈</p>
+<pre><code class="language-powershell">$env:HEAP='-Xms2g -Xmx2g -XX:MaxMetaspaceSize=256m'
+jmeter -n -t g1-burst.jmx -l g1-after.jtl -e -o report\g1-after `
+       -Jsampleresult.default.encoding=UTF-8 `
+       -Jsample_variables=outcome
+</code></pre>
+<ul>
+<li><code>-n</code>：非 GUI；</li>
+<li><code>-l</code>：原始样本；</li>
+<li><code>-e -o</code>：HTML 报告；</li>
+<li><code>-Jsampleresult.default.encoding=UTF-8</code>：不设的话中文 <code>errorMsg</code> 乱码，分类全废；</li>
+<li><code>-Jsample_variables=outcome</code>：把标签写进 jtl。</li>
+</ul>
+<h3 id="62">6.2 每轮固定顺序</h3>
+<pre><code class="language-text">记录基线 → 跑改造前 → 立刻取数 → 跑改造后 → 立刻取数 → 1 分钟后再取一次
+</code></pre>
+<h3 id="63">6.3 预热</h3>
+<p>应用刚启动时 JIT 没编译、类没加载、连接池没热，第一轮数据不能用。先空跑 100～200 个请求，或者把第一轮丢掉。</p>
+<h3 id="64">6.4 跑完立刻取数</h3>
+<pre><code class="language-sql">-- 订单数应该等于初始库存
+select count(*) from tb_voucher_order where voucher_id = ?;
+
+-- 同一个用户不能有多单
+select count(*) from (
+  select user_id from tb_voucher_order
+  where voucher_id = ? group by user_id having count(*) &gt; 1
+) t;
+
+-- 数据库库存应该归零
+select stock from tb_seckill_voucher where voucher_id = ?;
+</code></pre>
+<pre><code class="language-bash">redis-cli get   seckill:stock:&lt;id&gt;    # 0
+redis-cli scard seckill:order:&lt;id&gt;    # 等于初始库存
+</code></pre>
+<h3 id="65-1">6.5 为什么 1 分钟后再取一次</h3>
+<p>延迟关单会在下单约 1 分钟后关闭未支付订单，并<strong>把库存加回去</strong>。所以：</p>
+<ul>
+<li>“库存归零”必须压测结束<strong>立刻</strong>查；</li>
+<li>1 分钟后再查一次，验证“关单 + 回补”链路。</li>
+</ul>
+<h2 id="7">7. 结果怎么算</h2>
+<h3 id="71">7.1 按业务结果分类</h3>
+<p>不看 JMeter 的“平均值”，用 <code>analyze.ps1</code> 读 <code>.jtl</code>，按 <code>outcome</code> 分组输出：</p>
+<ul>
+<li>SUCCESS 的 p50 / p95 / p99；</li>
+<li>OUT_OF_STOCK 的 p95（快速拒绝路径）；</li>
+<li>HTTP/连接拒绝（接入层）；</li>
+<li>QPS = 样本数 ÷ 墙钟时间。</li>
+</ul>
+<h3 id="72">7.2 结果（改造前 → 改造后）</h3>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>指标</th>
+<th style="text-align: right;">改造前</th>
+<th style="text-align: right;">改造后</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>稳态 200 并发 × 5000</td>
+<td>QPS</td>
+<td style="text-align: right;">342</td>
+<td style="text-align: right;"><strong>1965</strong></td>
+</tr>
+<tr>
+<td></td>
+<td>p50</td>
+<td style="text-align: right;">517 ms</td>
+<td style="text-align: right;"><strong>28 ms</strong></td>
+</tr>
+<tr>
+<td></td>
+<td>p95</td>
+<td style="text-align: right;">592 ms</td>
+<td style="text-align: right;"><strong>110 ms</strong></td>
+</tr>
+<tr>
+<td></td>
+<td>p99</td>
+<td style="text-align: right;">795 ms</td>
+<td style="text-align: right;"><strong>134 ms</strong></td>
+</tr>
+<tr>
+<td>争抢 2000 抢 100</td>
+<td>成功 p50</td>
+<td style="text-align: right;">198 ms</td>
+<td style="text-align: right;"><strong>65 ms</strong></td>
+</tr>
+<tr>
+<td></td>
+<td>成功 p95</td>
+<td style="text-align: right;">303 ms</td>
+<td style="text-align: right;"><strong>88 ms</strong></td>
+</tr>
+<tr>
+<td></td>
+<td>拒绝 p95</td>
+<td style="text-align: right;">315 ms</td>
+<td style="text-align: right;"><strong>117 ms</strong></td>
+</tr>
+<tr>
+<td>2000 连接瞬时冲击</td>
+<td>连接被拒</td>
+<td style="text-align: right;">1007（50.4%）</td>
+<td style="text-align: right;"><strong>606（30.3%）</strong></td>
+</tr>
+<tr>
+<td>代价</td>
+<td>最终一致时间</td>
+<td style="text-align: right;">0 s</td>
+<td style="text-align: right;"><strong>10.4 s</strong></td>
+</tr>
+<tr>
+<td>守恒</td>
+<td>落库能力</td>
+<td style="text-align: right;">342 单/秒</td>
+<td style="text-align: right;">~350–390 单/秒</td>
+</tr>
+</tbody>
+</table>
+<p>正确性三组都通过：不超卖、不重复、库存归零、Redis 集合一致。</p>
+<h4 id="p50p95">什么是 P50、P95？</h4>
+<ul>
+<li>
+<p><strong>P50（中位数）</strong>：把所有的响应时间从小到大排个序，排在第 50% 那个位置的耗时。意思是“<strong>有 50% 的请求，响应时间比这个值快</strong>”。它代表了绝大多数用户的“正常体验”。</p>
+</li>
+<li>
+<p><strong>P95</strong>：排在第 95% 位置的耗时。意思是“<strong>有 95% 的请求，响应时间比这个值快</strong>”。它代表了**极端情况（长尾请求）**的体验。</p>
+</li>
+</ul>
+<h4 id="504-303">🚀 为什么改造后，被拒率从 50.4% 降到了 30.3%？</h4>
+<p>既然都是 2000 个并发，为什么改造后，能多放进去好几百人呢？</p>
+<p><strong>核心原因：翻台率变高了。</strong></p>
+<ul>
+<li>
+<p><strong>改造前（慢）</strong>：200 个人坐在座位上，处理一个请求要 <strong>500 毫秒</strong>。这就意味着，这 200 个座位，每秒只能接待 400 个人。门口的队列排得满满当当，很久才能消化掉一批。所以一半以上的人（50.4%）连门都进不去。</p>
+</li>
+<li>
+<p><strong>改造后（快）</strong>：经过你的优化，系统处理一个请求只要 <strong>30 毫秒</strong>。座位上的 200 个人，每秒能处理 6000 多个请求（理论上）。门口排队的 2000 个人，瞬间就被消化掉了。</p>
+</li>
+</ul>
+<p>因为系统处理速度变快了，<strong>“大门”腾出空位的速度就快</strong>，所以被操作系统无情拒绝的人，就从一半（50.4%）降到了不到三分之一（30.3%）。</p>
+<h2 id="8-jmeter">8. 读路径压测（不是 JMeter）</h2>
+<h3 id="81-jmeter">8.1 为什么不用 JMeter</h3>
+<p>券列表和券详情 L1 命中能到 <strong>8000–10000 QPS</strong>，JMeter 客户端自己会成为瓶颈，测出来的是压测机的上限。所以换成了自研的 <code>ReadBench.java</code>（虚拟线程 + 连接复用）。</p>
+<h3 id="82">8.2 压了哪三个接口</h3>
+<table>
+<thead>
+<tr>
+<th>接口</th>
+<th>缓存</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>GET /voucher/list/{shopId}</code></td>
+<td>Caffeine 5s → Redis 30s → MySQL</td>
+</tr>
+<tr>
+<td><code>GET /voucher/seckill/{id}</code></td>
+<td>Caffeine 5s → Redis 30s → MySQL</td>
+</tr>
+<tr>
+<td><code>GET /shop/{id}</code>（对照）</td>
+<td>逻辑过期 + 互斥重建</td>
+</tr>
+</tbody>
+</table>
+<h3 id="83">8.3 四种场景</h3>
+<ul>
+<li>L1 命中：5000 请求；</li>
+<li>L2 命中：1000 请求；</li>
+<li>两级全冷 + 20 并发；</li>
+<li>两级全冷 + 200 并发。</li>
+</ul>
+<h3 id="84">8.4 回源次数怎么数</h3>
+<h4 id="_2">简答</h4>
+<p>MyBatis 每条 SQL 打印 3 行日志（<code>Preparing</code> / <code>Parameters</code> / <code>Total</code>），把日志行数 <strong>÷ 3</strong> 就是查询条数。</p>
+<p>修复前 20 并发和 200 并发都是 <strong>11 次回源</strong>；修复后都是 <strong>1 次</strong>——回源次数和并发量无关，才叫“单飞”。</p>
+<p>“回源”就是：<strong>缓存没命中，请求穿到下一层，最后打到数据库去查。</strong></p>
+<p>在读路径里，一次请求的顺序是：</p>
+<pre><code class="language-text">请求
+  → L1 Caffeine 命中？ ── 是 → 直接返回（0 次回源）
+  → 否 → L2 Redis 命中？ ── 是 → 返回（0 次 MySQL 回源）
+  → 否 → 查 MySQL（这就是 1 次回源）
+</code></pre>
+<p>所以“MySQL 回源次数”= <strong>这次压测里，实际打到 MySQL 的查询有几条</strong>。</p>
+<h4 id="_3">为什么这个指标重要</h4>
+<p>QPS 和延迟好看，不代表缓存真的挡住了数据库：</p>
+<ul>
+<li>5000 个请求，如果 L1 全命中，回源 ≈ 0；</li>
+<li>如果缓存同时失效，200 个并发可能全冲进 MySQL，回源变成几十上百次——<strong>QPS 可能还行，但数据库已经在挨打</strong>。</li>
+</ul>
+<p>所以他们专门统计“回源次数”，验证缓存到底有没有起作用。</p>
+<h4 id="_4">文档里的几个数</h4>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th style="text-align: right;">回源次数</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>L1 命中 5000 请求</td>
+<td style="text-align: right;">≈ 0</td>
+<td>全走 Caffeine，没碰 Redis/MySQL</td>
+</tr>
+<tr>
+<td>两级全冷 + 200 并发（修复前）</td>
+<td style="text-align: right;"><strong>11 次</strong></td>
+<td>11 个线程同时没命中，各自查库（缓存击穿）</td>
+</tr>
+<tr>
+<td>两级全冷 + 200 并发（修复后）</td>
+<td style="text-align: right;"><strong>1 次</strong></td>
+<td>单飞：只有 1 个线程查库，其余等它</td>
+</tr>
+<tr>
+<td>券详情冷加载</td>
+<td style="text-align: right;">1 次 = <strong>2 条 SQL</strong></td>
+<td>要查 <code>tb_voucher</code> + <code>tb_seckill_voucher</code></td>
+</tr>
+</tbody>
+</table>
+<p>修复后 20 并发和 200 并发都是 1 次回源——<strong>回源次数和并发量无关</strong>，这才说明“请求合并”生效了。</p>
+<h4 id="_5">怎么数出来的</h4>
+<p>MyBatis 每执行一条 SQL，会打 3 行日志：</p>
+<pre><code class="language-text">Preparing: select ...
+Parameters: ...
+Total: 1
+</code></pre>
+<p>所以：</p>
+<pre><code class="language-text">回源次数 = 日志行数 ÷ 3
+</code></pre>
+<p>券详情一次冷加载要查 2 张表，所以是 2 条 SQL、6 行日志。</p>
+<blockquote>
+<p><strong>一句话：回源 = 缓存没挡住，请求落到 MySQL。</strong> 回源次数越少、且不随并发上升，说明缓存和请求合并越有效；回源次数随并发线性涨，就是缓存击穿。</p>
+</blockquote>
+<h3 id="85">8.5 交叉验证</h3>
+<p>同一场景（改造前，容量口径）：</p>
+<table>
+<thead>
+<tr>
+<th>工具</th>
+<th style="text-align: right;">QPS</th>
+<th style="text-align: right;">p50</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>JMeter 5.6.3</td>
+<td style="text-align: right;">342</td>
+<td style="text-align: right;">517 ms</td>
+</tr>
+<tr>
+<td>自研压测器</td>
+<td style="text-align: right;">372</td>
+<td style="text-align: right;">527 ms</td>
+</tr>
+<tr>
+<td>偏差</td>
+<td style="text-align: right;">8%</td>
+<td style="text-align: right;">2%</td>
+</tr>
+</tbody>
+</table>
+<p>偏差在可接受范围，说明两边都没明显失真。</p>
+<h2 id="9">9. 完整时间线（照着做）</h2>
+<ol>
+<li>启动 MySQL、Redis、RocketMQ；</li>
+<li><code>git worktree</code> 拉改造前代码，JDK 8 编译，起 8082；</li>
+<li>起改造后应用 8081，关 XXL-JOB；</li>
+<li>建两张券（库存 100 和 200000）；</li>
+<li>用 Lua 写 2 万个 token，生成 CSV；</li>
+<li>清空订单表、重置库存、删 Redis 三个 key；</li>
+<li>GUI 里画好三个 JMX，用 1～2 个线程调试通；</li>
+<li>删掉 Listener，命令行跑改造前 A/B/C；</li>
+<li>立刻查 SQL 和 Redis，记录结果；</li>
+<li>清场，命令行跑改造后 A/B/C；</li>
+<li>立刻查 SQL 和 Redis；1 分钟后再查一次；</li>
+<li>用 <code>analyze.ps1</code> 按 <code>outcome</code> 出分位，和上一步的数据对账。</li>
+</ol>
+<h2 id="10-6">10. 这份压测的 6 个亮点</h2>
+<blockquote>
+<p>面试不用六个全讲，挑 2～3 个和岗位相关的说。每个亮点都按“<strong>做了什么 → 为什么这么做 → 能证明什么</strong>”组织。</p>
+</blockquote>
+<h3 id="101">10.1 口径先行：三组场景各回答一个问题</h3>
+<table>
+<thead>
+<tr>
+<th>口径</th>
+<th style="text-align: right;">线程</th>
+<th style="text-align: right;">循环</th>
+<th>同步定时器</th>
+<th style="text-align: right;">库存</th>
+<th>回答什么问题</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A 整栈</td>
+<td style="text-align: right;">2000</td>
+<td style="text-align: right;">1</td>
+<td>groupSize=2000</td>
+<td style="text-align: right;">100</td>
+<td>2000 连接同时到达，接入层能接住多少</td>
+</tr>
+<tr>
+<td>B 干净</td>
+<td style="text-align: right;">200</td>
+<td style="text-align: right;">10</td>
+<td>无</td>
+<td style="text-align: right;">100</td>
+<td>请求不排队时的真实业务延迟</td>
+</tr>
+<tr>
+<td>C 容量</td>
+<td style="text-align: right;">200</td>
+<td style="text-align: right;">25</td>
+<td>无</td>
+<td style="text-align: right;">200000</td>
+<td>人人成功时的吞吐和最终一致时间</td>
+</tr>
+</tbody>
+</table>
+<p><strong>为什么这么分：</strong></p>
+<ul>
+<li>A 场景里有大量<strong>连接被拒</strong>和 Tomcat 排队，拿它比业务 P95 是错的；</li>
+<li>B 的 200 线程 = Tomcat <code>max-threads</code>，请求不排队，测出来的才是接口本身延迟；</li>
+<li>C 库存 20 万、请求 5000，人人有份，每个请求都走完“下单 → MQ → 落库”，才能测吞吐和最终一致。</li>
+</ul>
+<p><strong>能证明什么：</strong> 不是“跑了一个线程组”，而是先定义“哪组数据能回答哪个问题”，再谈数字。</p>
+<blockquote>
+<p>面试一句话：连接被拒、线程排队、业务拒绝是三种不同的失败，混在一起算平均值没有意义。</p>
+</blockquote>
+<h3 id="102-lua">10.2 数据不是随便造的：Lua 批量伪造登录态</h3>
+<p>真实登录 2 万次要手机号 + 验证码，大约 1 小时；而且“一人一单 + 每用户 5/s 限流”要求<strong>每个请求必须是不同用户</strong>。</p>
+<p>这个项目的登录态本质是 Redis 里的一个 Hash：</p>
+<pre><code class="language-text">key:   login:token:bench1
+field: id = 900001
+</code></pre>
+<p>拦截器拿 <code>authorization</code> 头拼上 <code>login:token:</code> 去查，查到就认为已登录。所以直接写 Redis：</p>
+<pre><code class="language-lua">for i = 1, n do
+  redis.call('hset', 'login:token:bench'..i, 'id', tostring(900000+i),
+             'nickName', 'bench'..i, 'icon', '')
+  redis.call('expire', 'login:token:bench'..i, ttl)
+end
+</code></pre>
+<pre><code class="language-bash">redis-cli --eval fabricate_tokens2.lua , 20000 86400
+</code></pre>
+<p><strong>几个细节：</strong></p>
+<ul>
+<li><code>--eval</code> 一次网络往返，2 万次 <code>HSET</code> + 2 万次 <code>EXPIRE</code> 在 Redis 服务端原子执行；</li>
+<li><code>id</code> 从 900000 开始，和真实用户隔离，跑完可以按 id 清理；</li>
+<li>生成 CSV（一行一个 token），JMeter 里 Header 写 <code>authorization=${token}</code>；</li>
+<li>2 万是账号池总量，单轮最多用 5000，<strong>不是 2 万并发</strong>。</li>
+</ul>
+<p><strong>能证明什么：</strong> 会造数据，也知道为什么不能真登录；知道 Lua 省的是 2 万次 RTT，不只是“写得短”。</p>
+<h3 id="103-http-200-jsr223">10.3 HTTP 200 不代表业务成功：JSR223 分类</h3>
+<p>秒杀失败也返回 <strong>HTTP 200</strong>：</p>
+<pre><code class="language-json">{&quot;success&quot;:false,&quot;errorMsg&quot;:&quot;库存不足&quot;}   ← HTTP 200
+{&quot;success&quot;:true,&quot;data&quot;:6466379...}        ← HTTP 200
+</code></pre>
+<p>如果加 <code>success:true</code> 断言，95% 的正常拒绝会被算成“失败”，错误率直接爆炸。所以改用 JSR223 给每个请求打标签：</p>
+<pre><code class="language-groovy">if (!&quot;200&quot;.equals(code)) { o = &quot;HTTP&quot; + code; }
+else if (body.contains('&quot;success&quot;:true')) { o = &quot;SUCCESS&quot;; }
+else if (body.contains('库存不足')) { o = &quot;OUT_OF_STOCK&quot;; }
+else if (body.contains('不能重复下单')) { o = &quot;DUPLICATE&quot;; }
+else if (body.contains('操作过于频繁')) { o = &quot;RATE_LIMITED&quot;; }
+else { o = &quot;OTHER&quot;; }
+vars.put(&quot;outcome&quot;, o);
+</code></pre>
+<p>运行时加 <code>-Jsample_variables=outcome</code>，标签落进 <code>.jtl</code>；分析时按 <code>outcome</code> 分组算 p50/p95/p99。</p>
+<p><strong>能证明什么：</strong> 分得清“通信成功”和“业务成功”，不会拿 JMeter 的默认错误率当结论。</p>
+<h3 id="104-qps">10.4 不只看 QPS：正确性对账</h3>
+<p>跑完立刻查四样：</p>
+<pre><code class="language-sql">-- 订单数 = 初始库存
+select count(*) from tb_voucher_order where voucher_id = ?;
+
+-- 重复用户 = 0
+select count(*) from (
+  select user_id from tb_voucher_order
+  where voucher_id = ? group by user_id having count(*) &gt; 1
+) t;
+
+-- 数据库库存归零
+select stock from tb_seckill_voucher where voucher_id = ?;
+</code></pre>
+<pre><code class="language-bash">redis-cli get   seckill:stock:&lt;id&gt;    # 0
+redis-cli scard seckill:order:&lt;id&gt;    # 等于初始库存
+</code></pre>
+<p><strong>为什么：</strong> QPS 高不代表没卖错。超卖、重复下单、库存漏扣，在 JMeter 报表里都看不出来。</p>
+<p><strong>能证明什么：</strong> 性能数回答“快不快”，正确性数回答“对不对”；两个都过才算跑通。</p>
+<h3 id="105-1">10.5 想到了 1 分钟后库存会变</h3>
+<p>延迟关单会在下单约 1 分钟后关闭未支付订单，并<strong>把库存加回去</strong>。所以取数顺序是：</p>
+<pre><code class="language-text">压测结束 → 立刻查（库存应为 0、订单数 = 库存）
+         → 等 1 分钟
+         → 再查一次（验证关单 + 回补）
+</code></pre>
+<p>因为 JMeter 不发真实的付款请求，所以那 100 个抢到券的人全是“未支付”状态。</p>
+<ol>
+<li>
+<p><strong>如果 1 分钟后去查，你看到库存变回了 100。</strong></p>
+</li>
+<li>
+<p>不懂机制的人一看就会慌：“坏了！明明卖了 100 个，库存怎么还是 100？根本没扣成功，系统<strong>漏扣</strong>了！”</p>
+</li>
+<li>
+<p>但实际上，这是因为订单超时没付钱，被系统自动取消了，把库存**退回来（回补）**了。</p>
+</li>
+</ol>
+<p>所以，必须立刻查一次（看库存变 0，证明扣减成功），等 1 分钟再查一次（看库存变回 100，证明超时退回成功），这样才不会把“退回的库存”冤枉成“系统漏扣”。</p>
+<h3 id="106">10.6 清场写到“不清会怎样”</h3>
+<table>
+<thead>
+<tr>
+<th>key</th>
+<th>作用</th>
+<th>不清的后果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>seckill:stock:{id}</code></td>
+<td>Redis 库存计数</td>
+<td>剩 0 → 下一轮全“库存不足”；剩一半 → 成功数对不上</td>
+</tr>
+<tr>
+<td><code>seckill:order:{id}</code></td>
+<td>已抢用户集合</td>
+<td>旧用户再抢 → “不能重复下单”，token 白费</td>
+</tr>
+<tr>
+<td><code>seckill:reservation:{id}:{userId}</code></td>
+<td>预扣流水</td>
+<td>对账把旧流水当“未落库” → 重投 MQ、回补库存，污染下一轮</td>
+</tr>
+</tbody>
+</table>
+<p><strong>两个坑：</strong></p>
+<ul>
+<li><code>DEL seckill:stock</code> 之后 Lua 返回 3（“库存未初始化”），必须 <code>SET</code> 回一个和 DB 一致的值；只删不补，整轮 100% 业务失败；</li>
+<li>复用同一张券要清 DB + 清 Redis + 补库存；新建券只是把“补库存”交给 <code>addSeckillVoucher</code> 自动做，<strong>旧券的 reservation 仍然要清</strong>。</li>
+</ul>
+<p><strong>能证明什么：</strong> 知道压测最容易错在“上一轮没清干净”，数据串轮比代码 bug 更难发现。</p>
+<h3 id="107-6">10.7 这 6 个亮点怎么用</h3>
+<p>面试时按岗位挑：</p>
+<ul>
+<li>偏业务/稳定性：讲 <strong>10.1、10.4、10.5</strong>，证明你知道测什么、怎么判断对错；</li>
+<li>偏中间件/性能：讲 <strong>10.3、10.6</strong>，证明你踩过 HTTP 200、缓存/Redis 状态串轮的坑；</li>
+<li>偏工程效率：讲 <strong>10.2</strong>，证明你会用 Lua 批量造数据，而不是傻循环。</li>
+</ul>
+<p>六个点的共同点：<strong>都不是“我会用 JMeter”，而是“我知道一次压测要回答什么问题、哪些数不能信”。</strong></p>
+<h2 id="_6">附：原始文档</h2>
+<ul>
+<li><a href="./jmeter-before-after.md">秒杀改造前后 A/B 压测报告</a></li>
+<li><a href="./read-path-and-cache-findings.md">读路径压测与多级缓存问题报告</a></li>
+<li><a href="./README.md">本地压测摘要</a></li>
+</ul>
+</main>
+
+<script>
+(function () {
+  // ---------- 目录：过滤 / 展开 / 收起 ----------
+  var filter = document.getElementById('tocFilter');
+  filter.addEventListener('input', function () {
+    var q = filter.value.trim().toLowerCase();
+    document.querySelectorAll('#toc li').forEach(function (li) {
+      li.style.display = (!q || li.textContent.toLowerCase().indexOf(q) >= 0) ? '' : 'none';
+    });
+    if (q) document.querySelectorAll('#toc details').forEach(function (d) { d.open = true; });
+  });
+  document.getElementById('expandToc').onclick = function () {
+    document.querySelectorAll('#toc details').forEach(function (d) { d.open = true; });
+  };
+  document.getElementById('collapseToc').onclick = function () {
+    document.querySelectorAll('#toc details').forEach(function (d) { d.open = false; });
+  };
+  document.querySelectorAll('#toc a').forEach(function (a) {
+    a.addEventListener('click', function (e) { e.stopPropagation(); });
+  });
+
+  // ---------- mermaid：默认折叠，展开时才渲染 ----------
+  var mermaidReady = false;
+  function initMermaid() {
+    if (mermaidReady || typeof mermaid === 'undefined') return;
+    mermaid.initialize({ startOnLoad: false, theme: 'default', securityLevel: 'loose' });
+    mermaidReady = true;
+  }
+  function renderOne(el) {
+    if (!el || el.dataset.rendered === '1') return;
+    initMermaid();
+    if (!mermaidReady) return;
+    el.dataset.rendered = '1';
+    mermaid.run({ nodes: [el] }).catch(function (err) {
+      el.dataset.rendered = '0';
+      el.innerHTML = '<pre class="mermaid-error">渲染失败：' + ((err && err.message) || err) + '</pre>';
+    });
+  }
+  document.querySelectorAll('.diagram-block details').forEach(function (d) {
+    d.addEventListener('toggle', function () {
+      if (d.open) renderOne(d.querySelector('.mermaid'));
+    });
+  });
+  function expandFigs() { document.querySelectorAll('.diagram-block details').forEach(function (d) { d.open = true; }); }
+  function collapseFigs() { document.querySelectorAll('.diagram-block details').forEach(function (d) { d.open = false; }); }
+  document.getElementById('expandFigs').onclick = expandFigs;
+  document.getElementById('collapseFigs').onclick = collapseFigs;
+  document.getElementById('topExpandFigs').onclick = expandFigs;
+  document.getElementById('topCollapseFigs').onclick = collapseFigs;
+
+  // ---------- 每张图的“复制源码”按钮 ----------
+  document.querySelectorAll('.diagram-block').forEach(function (block) {
+    var summary = block.querySelector('.diagram-summary');
+    var srcEl = block.querySelector('.mermaid-src');
+    if (!summary || !srcEl) return;
+    var btn = document.createElement('button');
+    btn.className = 'copy-mermaid';
+    btn.textContent = '复制源码';
+    btn.onclick = function (e) {
+      e.preventDefault();
+      e.stopPropagation();   // 阻止冒泡，避免顺带展开/收起
+      navigator.clipboard.writeText(srcEl.textContent).then(function () {
+        btn.textContent = '已复制';
+        setTimeout(function () { btn.textContent = '复制源码'; }, 1200);
+      });
+    };
+    summary.appendChild(btn);
+  });
+
+  // ---------- 代码块复制按钮 ----------
+  document.querySelectorAll('main pre').forEach(function (pre) {
+    if (pre.closest('.mermaid-wrap')) return;
+    var btn = document.createElement('button');
+    btn.className = 'copy-btn';
+    btn.textContent = '复制';
+    btn.onclick = function () {
+      navigator.clipboard.writeText(pre.innerText).then(function () {
+        btn.textContent = '已复制';
+        setTimeout(function () { btn.textContent = '复制'; }, 1200);
+      });
+    };
+    pre.appendChild(btn);
+  });
+
+  // ---------- 目录当前章节高亮 ----------
+  var links = {};
+  document.querySelectorAll('#toc a.toc-link').forEach(function (a) {
+    links[a.getAttribute('href').slice(1)] = a;
+  });
+  if (window.IntersectionObserver) {
+    var obs = new IntersectionObserver(function (entries) {
+      entries.forEach(function (en) {
+        if (en.isIntersecting && links[en.target.id]) {
+          document.querySelectorAll('#toc a.active').forEach(function (x) { x.classList.remove('active'); });
+          links[en.target.id].classList.add('active');
+        }
+      });
+    }, { rootMargin: '0px 0px -85% 0px' });
+    document.querySelectorAll('main h2, main h3, main h4').forEach(function (h) { obs.observe(h); });
+  }
+})();
+</script>
+<script>
+(function () {
+  var toggle = document.getElementById('tocToggle');
+  if (!toggle) return;
+  document.querySelectorAll('#toc a').forEach(function (a) {
+    a.addEventListener('click', function () { toggle.checked = false; });
+  });
+})();
+</script>
+</body>
+</html>
